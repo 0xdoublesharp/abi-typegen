@@ -185,7 +185,7 @@ fn godot_naming_and_payability_keep_generated_methods_distinct() {
         "Names",
         json!([
             {"type":"constructor","inputs":[]},
-            function("", json!([]), json!([]), "pure"),
+            function("___", json!([]), json!([]), "pure"),
             function("_0", json!([{"name":"_0","type":"bool"},{"name":"return","type":"bool"},{"name":"_","type":"bool"}]), json!([]), "view"),
             function("deposit", json!([]), json!([]), "payable"),
             function("set", json!([]), json!([]), "nonpayable"),

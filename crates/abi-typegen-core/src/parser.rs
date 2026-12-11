@@ -1,7 +1,8 @@
 //! Foundry artifact JSON parser — deserializes ABI and NatSpec into [`ContractIr`].
 
-use crate::types::*;
+use crate::{signature::signature, types::*};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// Error returned by artifact and type-string parsing functions.
@@ -33,6 +34,15 @@ pub enum ParseError {
     /// A tuple ABI type had no components.
     #[error("tuple has no components")]
     EmptyTuple,
+    /// Combined tuple and array nesting exceeds the runtime's supported depth.
+    #[error("ABI type nesting exceeds 64")]
+    TypeTooDeep,
+    /// A function, event, or error is missing its name.
+    #[error("ABI {0} requires a non-empty name")]
+    MissingName(String),
+    /// A special entry is present more than once.
+    #[error("duplicate ABI {0}")]
+    DuplicateItem(String),
     /// A type parse error with additional context about which parameter it occurred in.
     #[error("in {context}: {source}")]
     InParam {
@@ -51,33 +61,10 @@ type Result<T> = std::result::Result<T, ParseError>;
 
 #[derive(Deserialize)]
 struct Artifact {
-    abi: serde_json::Value,
-    #[serde(default)]
-    metadata: Option<serde_json::Value>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawDevDoc {
-    #[allow(dead_code)]
-    title: Option<String>,
-    details: Option<String>,
-    #[serde(default)]
-    methods: HashMap<String, RawDocEntry>,
-    #[serde(default)]
-    events: HashMap<String, RawDocEntry>,
-    #[serde(default)]
-    errors: HashMap<String, RawDocEntry>,
-}
-
-#[derive(Deserialize, Default)]
-struct RawUserDoc {
-    notice: Option<String>,
-    #[serde(default)]
-    methods: HashMap<String, RawUserEntry>,
-    #[serde(default)]
-    events: HashMap<String, RawUserEntry>,
-    #[serde(default)]
-    errors: HashMap<String, RawUserEntry>,
+    abi: Vec<Value>,
+    metadata: Option<Value>,
+    devdoc: Option<Value>,
+    userdoc: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -89,49 +76,78 @@ struct RawDocEntry {
     returns: HashMap<String, String>,
 }
 
-#[derive(Deserialize, Default)]
-struct RawUserEntry {
-    notice: Option<String>,
-}
-
 // ── ABI item deserialization ────────────────────────────────────────────────
 
+// Borrow strings from the preserved ABI tree until the IR needs to own them.
 #[derive(Deserialize)]
-struct RawAbiItem {
+struct RawAbiItem<'a> {
     #[serde(rename = "type")]
-    ty: String,
+    ty: &'a str,
     #[serde(default)]
-    name: Option<String>,
+    name: Option<&'a str>,
     #[serde(default)]
-    inputs: Vec<RawParam>,
+    inputs: Vec<RawParam<'a>>,
     #[serde(default)]
-    outputs: Vec<RawParam>,
+    outputs: Vec<RawParam<'a>>,
     #[serde(rename = "stateMutability")]
-    state_mutability: Option<String>,
+    state_mutability: Option<&'a str>,
+    #[serde(default)]
+    constant: bool,
+    #[serde(default)]
+    payable: bool,
     #[serde(default)]
     anonymous: bool,
 }
 
-#[derive(Deserialize, Clone)]
-pub(crate) struct RawParam {
+impl RawAbiItem<'_> {
+    fn required_name(&self) -> Result<String> {
+        self.name
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ParseError::MissingName(self.ty.to_owned()))
+    }
+
+    fn mutability(&self) -> Result<StateMutability> {
+        // Older ABIs only carry boolean flags. Modern stateMutability wins.
+        let legacy = if self.constant && self.ty == "function" {
+            Some("view")
+        } else if self.payable {
+            Some("payable")
+        } else {
+            None
+        };
+        parse_state_mutability(self.ty, self.state_mutability.or(legacy))
+    }
+}
+
+#[derive(Deserialize)]
+struct RawParam<'a> {
     #[serde(default)]
-    name: String,
+    name: &'a str,
     #[serde(rename = "type")]
-    ty: String,
+    ty: &'a str,
     #[serde(rename = "internalType")]
-    internal_type: Option<String>,
+    internal_type: Option<&'a str>,
     #[serde(default)]
-    components: Vec<RawParam>,
+    components: Vec<RawParam<'a>>,
     #[serde(default)]
     indexed: bool,
 }
 
 // ── SolType parsing ─────────────────────────────────────────────────────────
 
-pub(crate) fn parse_sol_type(ty_str: &str, components: &[RawParam]) -> Result<SolType> {
+fn parse_sol_type(ty_str: &str, components: &[RawParam<'_>]) -> Result<SolType> {
+    parse_nested_type(ty_str, components, 0)
+}
+
+fn parse_nested_type(ty_str: &str, components: &[RawParam<'_>], depth: usize) -> Result<SolType> {
+    // A single JSON string can contain arbitrarily many array suffixes.
+    if depth > 64 {
+        return Err(ParseError::TypeTooDeep);
+    }
     // Dynamic array: strip trailing []
     if let Some(rest) = ty_str.strip_suffix("[]") {
-        let inner = parse_sol_type(rest, components)?;
+        let inner = parse_nested_type(rest, components, depth + 1)?;
         return Ok(SolType::Array(Box::new(inner)));
     }
 
@@ -143,7 +159,7 @@ pub(crate) fn parse_sol_type(ty_str: &str, components: &[RawParam]) -> Result<So
             .all(|byte| byte.is_ascii_digit())
         && let Ok(size) = ty_str[bracket + 1..ty_str.len() - 1].parse::<usize>()
     {
-        let inner = parse_sol_type(&ty_str[..bracket], components)?;
+        let inner = parse_nested_type(&ty_str[..bracket], components, depth + 1)?;
         return Ok(SolType::FixedArray(Box::new(inner), size));
     }
 
@@ -160,9 +176,9 @@ pub(crate) fn parse_sol_type(ty_str: &str, components: &[RawParam]) -> Result<So
                 .iter()
                 .map(|c| {
                     Ok(TupleComponent {
-                        name: c.name.clone(),
-                        ty: parse_sol_type(&c.ty, &c.components)?,
-                        internal_type: c.internal_type.clone(),
+                        name: c.name.to_owned(),
+                        ty: parse_nested_type(c.ty, &c.components, depth + 1)?,
+                        internal_type: c.internal_type.map(str::to_owned),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -218,26 +234,26 @@ pub(crate) fn parse_sol_type(ty_str: &str, components: &[RawParam]) -> Result<So
     }
 }
 
-fn raw_param_to_abi_param(p: &RawParam) -> Result<AbiParam> {
+fn raw_param_to_abi_param(p: &RawParam<'_>) -> Result<AbiParam> {
     Ok(AbiParam {
-        name: p.name.clone(),
-        ty: parse_sol_type(&p.ty, &p.components).map_err(|e| ParseError::InParam {
+        name: p.name.to_owned(),
+        ty: parse_sol_type(p.ty, &p.components).map_err(|e| ParseError::InParam {
             context: format!("param '{}'", p.name),
             source: Box::new(e),
         })?,
-        internal_type: p.internal_type.clone(),
+        internal_type: p.internal_type.map(str::to_owned),
     })
 }
 
-fn raw_param_to_event_param(p: &RawParam) -> Result<AbiEventParam> {
+fn raw_param_to_event_param(p: &RawParam<'_>) -> Result<AbiEventParam> {
     Ok(AbiEventParam {
-        name: p.name.clone(),
-        ty: parse_sol_type(&p.ty, &p.components).map_err(|e| ParseError::InParam {
+        name: p.name.to_owned(),
+        ty: parse_sol_type(p.ty, &p.components).map_err(|e| ParseError::InParam {
             context: format!("event param '{}'", p.name),
             source: Box::new(e),
         })?,
         indexed: p.indexed,
-        internal_type: p.internal_type.clone(),
+        internal_type: p.internal_type.map(str::to_owned),
     })
 }
 
@@ -268,27 +284,97 @@ fn parse_state_mutability(item_type: &str, s: Option<&str>) -> Result<StateMutab
 
 // ── NatSpec extraction ──────────────────────────────────────────────────────
 
-fn function_sig<'a>(name: &str, inputs: impl Iterator<Item = &'a SolType>) -> String {
-    let params = inputs.map(SolType::canonical).collect::<Vec<_>>().join(",");
-    format!("{}({})", name, params)
+struct Docs<'a> {
+    dev: Option<&'a Value>,
+    user: Option<&'a Value>,
 }
 
-fn extract_natspec(
-    sig: &str,
-    devdoc_methods: &HashMap<String, RawDocEntry>,
-    userdoc_methods: &HashMap<String, RawUserEntry>,
-) -> Option<NatSpec> {
-    let dev = devdoc_methods.get(sig);
-    let user = userdoc_methods.get(sig);
-    if dev.is_none() && user.is_none() {
-        return None;
+impl Docs<'_> {
+    fn contract(&self) -> Option<NatSpec> {
+        let notice = self
+            .user
+            .and_then(|v| v.get("notice"))
+            .and_then(Value::as_str);
+        let details = self
+            .dev
+            .and_then(|v| v.get("details"))
+            .and_then(Value::as_str);
+        (notice.is_some() || details.is_some()).then(|| NatSpec {
+            notice: notice.map(str::to_owned),
+            dev: details.map(str::to_owned),
+            ..Default::default()
+        })
     }
-    Some(NatSpec {
-        notice: user.and_then(|u| u.notice.clone()),
-        dev: dev.and_then(|d| d.details.clone()),
-        params: dev.map(|d| d.params.clone()).unwrap_or_default(),
-        returns: dev.map(|d| d.returns.clone()).unwrap_or_default(),
-    })
+
+    fn item<'a>(
+        &self,
+        section: &str,
+        name: &str,
+        inputs: impl Iterator<Item = &'a SolType>,
+    ) -> Option<NatSpec> {
+        let entries = |value: &&Value| value.as_object().is_some_and(|map| !map.is_empty());
+        let dev = self.dev.and_then(|v| v.get(section)).filter(entries);
+        let user = self.user.and_then(|v| v.get(section)).filter(entries);
+        if dev.is_none() && user.is_none() {
+            return None;
+        }
+        let sig = signature(name, inputs);
+        // solc emits arrays for custom errors sharing a signature. The IR
+        // stores one entry per signature. Older artifacts use plain objects.
+        fn entry(value: &Value) -> Option<&Value> {
+            match value {
+                Value::Array(entries) => entries.iter().find(|entry| entry.is_object()),
+                Value::Object(_) => Some(value),
+                _ => None,
+            }
+        }
+        let dev = dev.and_then(|map| map.get(&sig)).and_then(entry);
+        let user = user.and_then(|map| map.get(&sig)).and_then(entry);
+        if dev.is_none() && user.is_none() {
+            return None;
+        }
+        let dev = dev
+            .and_then(|v| RawDocEntry::deserialize(v).ok())
+            .unwrap_or_default();
+        Some(NatSpec {
+            notice: user
+                .and_then(|v| v.get("notice")?.as_str())
+                .map(str::to_owned),
+            dev: dev.details,
+            params: dev.params,
+            returns: dev.returns,
+        })
+    }
+}
+
+impl ContractIr {
+    /// Maps canonical function signatures to their positions in the original ABI.
+    ///
+    /// Overloads in [`ContractIr::functions`] follow selector order, while ABI
+    /// consumers must use the original array order. Missing or malformed entries
+    /// in a manually constructed IR are skipped.
+    pub fn function_abi_indices(&self) -> HashMap<String, usize> {
+        let mut indices = HashMap::new();
+        for (index, item) in self.raw_abi.as_array().into_iter().flatten().enumerate() {
+            if item.get("type").and_then(Value::as_str) != Some("function") {
+                continue;
+            }
+            let Ok(raw) = RawAbiItem::deserialize(item) else {
+                continue;
+            };
+            let Some(name) = raw.name else { continue };
+            let Ok(types) = raw
+                .inputs
+                .iter()
+                .map(|input| parse_sol_type(input.ty, &input.components))
+                .collect::<Result<Vec<_>>>()
+            else {
+                continue;
+            };
+            indices.insert(signature(name, &types), index);
+        }
+        indices
+    }
 }
 
 // ── Main parse entry point ──────────────────────────────────────────────────
@@ -307,36 +393,21 @@ pub fn parse_type_string(ty_str: &str) -> Result<SolType> {
 pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     let artifact: Artifact = serde_json::from_str(json)?;
 
-    // Extract NatSpec docs
-    let (devdoc, userdoc, contract_notice, contract_dev) = if let Some(meta) = &artifact.metadata {
-        // Deserialize from &Value directly — avoids cloning the doc subtrees.
-        let dev: RawDevDoc = meta
-            .pointer("/output/devdoc")
-            .and_then(|v| RawDevDoc::deserialize(v).ok())
-            .unwrap_or_default();
-        let user: RawUserDoc = meta
-            .pointer("/output/userdoc")
-            .and_then(|v| RawUserDoc::deserialize(v).ok())
-            .unwrap_or_default();
-        let cn = user.notice.clone();
-        let cd = dev.details.clone();
-        (dev, user, cn, cd)
-    } else {
-        (RawDevDoc::default(), RawUserDoc::default(), None, None)
+    // Foundry embeds metadata as a JSON object. solc can return encoded
+    // JSON or expose devdoc/userdoc directly in its combined output.
+    let metadata = match artifact.metadata {
+        Some(Value::String(encoded)) => serde_json::from_str(&encoded).ok(),
+        other => other,
     };
-
-    let contract_natspec = if contract_notice.is_some() || contract_dev.is_some() {
-        Some(NatSpec {
-            notice: contract_notice,
-            dev: contract_dev,
-            ..Default::default()
-        })
-    } else {
-        None
+    let output = metadata.as_ref().and_then(|v| v.get("output"));
+    let docs = Docs {
+        dev: output
+            .and_then(|v| v.get("devdoc"))
+            .or(artifact.devdoc.as_ref()),
+        user: output
+            .and_then(|v| v.get("userdoc"))
+            .or(artifact.userdoc.as_ref()),
     };
-
-    // Parse ABI items — deserialize from &Value to avoid cloning the entire ABI JSON tree.
-    let raw_items: Vec<RawAbiItem> = Deserialize::deserialize(&artifact.abi)?;
 
     let mut functions = Vec::new();
     let mut events = Vec::new();
@@ -345,10 +416,11 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     let mut has_fallback = false;
     let mut has_receive = false;
 
-    for item in &raw_items {
-        match item.ty.as_str() {
+    for value in &artifact.abi {
+        let item = RawAbiItem::deserialize(value)?;
+        match item.ty {
             "function" => {
-                let name = item.name.as_deref().unwrap_or("").to_string();
+                let name = item.required_name()?;
                 let inputs: Vec<AbiParam> = item
                     .inputs
                     .iter()
@@ -359,28 +431,23 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                     .iter()
                     .map(raw_param_to_abi_param)
                     .collect::<Result<_>>()?;
-                let sig = function_sig(&name, inputs.iter().map(|input| &input.ty));
-                let natspec = extract_natspec(&sig, &devdoc.methods, &userdoc.methods);
+                let natspec = docs.item("methods", &name, inputs.iter().map(|input| &input.ty));
                 functions.push(AbiFunction {
                     name,
                     inputs,
                     outputs,
-                    state_mutability: parse_state_mutability(
-                        &item.ty,
-                        item.state_mutability.as_deref(),
-                    )?,
+                    state_mutability: item.mutability()?,
                     natspec,
                 });
             }
             "event" => {
-                let name = item.name.as_deref().unwrap_or("").to_string();
+                let name = item.required_name()?;
                 let inputs: Vec<AbiEventParam> = item
                     .inputs
                     .iter()
                     .map(raw_param_to_event_param)
                     .collect::<Result<_>>()?;
-                let sig = function_sig(&name, inputs.iter().map(|input| &input.ty));
-                let natspec = extract_natspec(&sig, &devdoc.events, &userdoc.events);
+                let natspec = docs.item("events", &name, inputs.iter().map(|input| &input.ty));
                 events.push(AbiEvent {
                     name,
                     inputs,
@@ -389,14 +456,13 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                 });
             }
             "error" => {
-                let name = item.name.as_deref().unwrap_or("").to_string();
+                let name = item.required_name()?;
                 let inputs: Vec<AbiParam> = item
                     .inputs
                     .iter()
                     .map(raw_param_to_abi_param)
                     .collect::<Result<_>>()?;
-                let sig = function_sig(&name, inputs.iter().map(|input| &input.ty));
-                let natspec = extract_natspec(&sig, &devdoc.errors, &userdoc.errors);
+                let natspec = docs.item("errors", &name, inputs.iter().map(|input| &input.ty));
                 errors.push(AbiError {
                     name,
                     inputs,
@@ -404,6 +470,9 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                 });
             }
             "constructor" => {
+                if constructor.is_some() {
+                    return Err(ParseError::DuplicateItem(item.ty.to_owned()));
+                }
                 let inputs: Vec<AbiParam> = item
                     .inputs
                     .iter()
@@ -411,18 +480,21 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                     .collect::<Result<_>>()?;
                 constructor = Some(AbiConstructor {
                     inputs,
-                    state_mutability: parse_state_mutability(
-                        &item.ty,
-                        item.state_mutability.as_deref(),
-                    )?,
+                    state_mutability: item.mutability()?,
                 });
             }
             "fallback" => {
-                parse_state_mutability(&item.ty, item.state_mutability.as_deref())?;
+                if has_fallback {
+                    return Err(ParseError::DuplicateItem(item.ty.to_owned()));
+                }
+                item.mutability()?;
                 has_fallback = true;
             }
             "receive" => {
-                parse_state_mutability(&item.ty, item.state_mutability.as_deref())?;
+                if has_receive {
+                    return Err(ParseError::DuplicateItem(item.ty.to_owned()));
+                }
+                item.mutability()?;
                 has_receive = true;
             }
             unknown => {
@@ -437,16 +509,32 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     // Numbered aliases must retain solc's selector order even when another
     // compiler enumerates overloads differently. Reorder only same-name slots;
     // parameter order, unrelated functions, and the preserved ABI stay intact.
-    let mut overloads: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut first_positions = HashMap::new();
+    let mut overloads = HashMap::new();
     for (index, function) in functions.iter().enumerate() {
-        overloads.entry(&function.name).or_default().push(index);
+        let first = *first_positions
+            .entry(function.name.as_str())
+            .or_insert(index);
+        if index != first {
+            overloads
+                .entry(first)
+                .or_insert_with(|| vec![first])
+                .push(index);
+        }
     }
-    let groups: Vec<_> = overloads.into_values().filter(|g| g.len() > 1).collect();
-    for indices in groups {
-        let mut ordered: Vec<_> = indices.iter().map(|&i| functions[i].clone()).collect();
-        ordered.sort_by_cached_key(AbiFunction::selector);
-        for (index, function) in indices.into_iter().zip(ordered) {
-            functions[index] = function;
+    for indices in overloads.into_values() {
+        // Sort positions and apply permutation cycles in place. A function
+        // can own a large tree of nested tuple types and documentation.
+        let mut order: Vec<_> = (0..indices.len()).collect();
+        order.sort_by_cached_key(|&i| functions[indices[i]].selector());
+        for start in 0..order.len() {
+            let mut current = start;
+            while order[current] != start {
+                let next = std::mem::replace(&mut order[current], current);
+                functions.swap(indices[current], indices[next]);
+                current = next;
+            }
+            order[current] = current;
         }
     }
 
@@ -458,8 +546,8 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
         errors,
         has_fallback,
         has_receive,
-        natspec: contract_natspec,
-        raw_abi: artifact.abi,
+        natspec: docs.contract(),
+        raw_abi: Value::Array(artifact.abi),
     })
 }
 
@@ -533,16 +621,16 @@ mod tests {
     fn parses_tuple() {
         let comps = vec![
             RawParam {
-                name: "shares".into(),
-                ty: "uint256".into(),
+                name: "shares",
+                ty: "uint256",
                 internal_type: None,
                 components: vec![],
                 indexed: false,
             },
             RawParam {
-                name: "token".into(),
-                ty: "address".into(),
-                internal_type: Some("address".into()),
+                name: "token",
+                ty: "address",
+                internal_type: Some("address"),
                 components: vec![],
                 indexed: false,
             },
@@ -1131,16 +1219,16 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn parses_nested_tuple() {
         let inner = vec![RawParam {
-            name: "x".into(),
-            ty: "uint256".into(),
+            name: "x",
+            ty: "uint256",
             internal_type: None,
             components: vec![],
             indexed: false,
         }];
         let comps = vec![RawParam {
-            name: "inner".into(),
-            ty: "tuple".into(),
-            internal_type: Some("struct Foo.Inner".into()),
+            name: "inner",
+            ty: "tuple",
+            internal_type: Some("struct Foo.Inner"),
             components: inner,
             indexed: false,
         }];

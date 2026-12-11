@@ -162,15 +162,20 @@ pub struct ContractIr {
 impl ContractIr {
     /// Whether the fallback in the preserved ABI accepts Ether.
     ///
-    /// Missing fallback mutability retains the legacy nonpayable default.
+    /// Legacy ABIs use the `payable` flag when `stateMutability` is absent.
     pub fn fallback_is_payable(&self) -> bool {
         self.raw_abi.as_array().is_some_and(|items| {
             items.iter().any(|item| {
                 item.get("type").and_then(serde_json::Value::as_str) == Some("fallback")
-                    && item
+                    && match item
                         .get("stateMutability")
                         .and_then(serde_json::Value::as_str)
-                        == Some("payable")
+                    {
+                        Some(mutability) => mutability == "payable",
+                        None => {
+                            item.get("payable").and_then(serde_json::Value::as_bool) == Some(true)
+                        }
+                    }
             })
         })
     }

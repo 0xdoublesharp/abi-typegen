@@ -1,4 +1,8 @@
-use abi_typegen_core::{parser::parse_artifact, types::StateMutability};
+use abi_typegen_core::{
+    ParseError,
+    parser::{parse_artifact, parse_type_string},
+    types::StateMutability,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -25,6 +29,109 @@ fn special_entry_mutability_is_validated_at_the_parse_boundary() {
 
 fn artifact(abi: Value) -> String {
     json!({"abi":abi}).to_string()
+}
+
+#[test]
+fn nesting_limit_counts_tuple_and_array_layers_together() {
+    let ty = format!("uint{}", "[2][]".repeat(32));
+    assert!(parse_type_string(&ty).is_ok());
+    assert!(matches!(
+        parse_type_string(&format!("uint{}", "[]".repeat(10_000))),
+        Err(ParseError::TypeTooDeep)
+    ));
+    let abi = json!([{"type":"function","name":"f","inputs":[
+        {"name":"outer","type":"tuple","components":[{"type":ty}]}
+    ]}]);
+    let error = parse_artifact("Token", &artifact(abi)).expect_err("combined depth is 65");
+    assert!(error.to_string().contains("outer"));
+    assert!(error.to_string().contains("nesting"));
+}
+
+#[test]
+fn named_items_need_names_and_special_entries_are_unique() {
+    for kind in ["function", "event", "error"] {
+        for item in [json!({"type":kind}), json!({"type":kind,"name":" "})] {
+            assert!(matches!(
+                parse_artifact("Token", &artifact(json!([item]))),
+                Err(ParseError::MissingName(name)) if name == kind
+            ));
+        }
+    }
+    for kind in ["constructor", "fallback", "receive"] {
+        let abi = json!([{"type":kind},{"type":kind}]);
+        assert!(matches!(
+            parse_artifact("Token", &artifact(abi)),
+            Err(ParseError::DuplicateItem(name)) if name == kind
+        ));
+    }
+}
+
+#[test]
+fn modern_mutability_overrides_legacy_flags_without_changing_raw_abi() {
+    let abi = json!([
+        {"type":"function","name":"read","constant":true,"payable":false},
+        {"type":"function","name":"deposit","payable":true},
+        {"type":"function","name":"update","constant":true,"stateMutability":"nonpayable"},
+        {"type":"constructor","payable":true},
+        {"type":"fallback","payable":true}
+    ]);
+    let ir = parse_artifact("Token", &artifact(abi.clone())).expect("legacy ABI");
+    assert_eq!(ir.raw_abi, abi);
+    assert_eq!(ir.functions[0].state_mutability, StateMutability::View);
+    assert_eq!(ir.functions[1].state_mutability, StateMutability::Payable);
+    assert_eq!(
+        ir.functions[2].state_mutability,
+        StateMutability::NonPayable
+    );
+    assert!(ir.fallback_is_payable());
+    assert_eq!(
+        ir.constructor.expect("constructor").state_mutability,
+        StateMutability::Payable
+    );
+    let modern = json!([{"type":"fallback","stateMutability":"nonpayable","payable":true}]);
+    assert!(
+        !parse_artifact("Modern", &artifact(modern))
+            .expect("modern ABI")
+            .fallback_is_payable()
+    );
+}
+
+#[test]
+fn solc_error_doc_arrays_do_not_erase_other_natspec() {
+    let abi = json!([
+        {"type":"error","name":"Denied","inputs":[{"name":"user","type":"address"}]},
+        {"type":"function","name":"test","inputs":[],"outputs":[{"type":"bool"}]}
+    ]);
+    let output = json!({
+        "devdoc":{"errors":{"Denied(address)":[{"details":"Denied to user","params":{"user":"Not allowed"}}]}},
+        "userdoc":{"errors":{"Denied(address)":[{"notice":"Access denied"}]},
+            "methods":{"test()":{"notice":"Returns true"}},"notice":"My contract"}
+    });
+    let metadata = json!({"output":output});
+    for artifact in [
+        json!({"abi":abi,"metadata":metadata}),
+        json!({"abi":abi,"metadata":metadata.to_string()}),
+        json!({"abi":abi,"devdoc":output["devdoc"],"userdoc":output["userdoc"]}),
+    ] {
+        let ir = parse_artifact("Example", &artifact.to_string()).expect("solc artifact");
+        assert_eq!(
+            ir.natspec.expect("contract").notice.as_deref(),
+            Some("My contract")
+        );
+        assert_eq!(
+            ir.functions[0]
+                .natspec
+                .as_ref()
+                .expect("function")
+                .notice
+                .as_deref(),
+            Some("Returns true")
+        );
+        let doc = ir.errors[0].natspec.as_ref().expect("error");
+        assert_eq!(doc.notice.as_deref(), Some("Access denied"));
+        assert_eq!(doc.dev.as_deref(), Some("Denied to user"));
+        assert_eq!(doc.params["user"], "Not allowed");
+    }
 }
 
 #[test]
@@ -58,6 +165,14 @@ fn overload_order_uses_canonical_selectors_and_preserves_metadata() {
         }}}}});
         let ir = parse_artifact("Routes", &source.to_string()).unwrap();
         assert_eq!(ir.raw_abi, source["abi"]);
+        let indices = ir.function_abi_indices();
+        assert_eq!(indices.len(), 3);
+        assert_eq!(indices["middle()"], 2);
+        assert_eq!(source["abi"][indices[signature]], nested);
+        assert_eq!(
+            source["abi"][indices["route(bytes32[2][],uint256[3][])"]],
+            simple
+        );
         assert_eq!(
             ir.functions[0].signature(),
             "route(bytes32[2][],uint256[3][])"

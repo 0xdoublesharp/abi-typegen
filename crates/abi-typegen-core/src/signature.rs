@@ -2,41 +2,58 @@
 
 use crate::types::{AbiError, AbiEvent, AbiFunction, SolType};
 use alloy_primitives::{B256, FixedBytes, keccak256};
+use std::fmt::Write;
 
 impl SolType {
     /// Returns the canonical ABI type string used in signatures.
     ///
     /// Tuples expand to their component types, e.g. `(uint256,address)[]`.
     pub fn canonical(&self) -> String {
+        let mut out = String::new();
+        self.push_canonical(&mut out);
+        out
+    }
+
+    // Render nested types into one buffer, including inside function signatures.
+    fn push_canonical(&self, out: &mut String) {
         match self {
-            SolType::Uint(bits) => format!("uint{bits}"),
-            SolType::Int(bits) => format!("int{bits}"),
-            SolType::Bool => "bool".to_string(),
-            SolType::Address => "address".to_string(),
-            SolType::Bytes => "bytes".to_string(),
-            SolType::BytesN(size) => format!("bytes{size}"),
-            SolType::StringType => "string".to_string(),
-            SolType::Array(inner) => format!("{}[]", inner.canonical()),
-            SolType::FixedArray(inner, size) => format!("{}[{size}]", inner.canonical()),
-            SolType::Tuple(components) => format!(
-                "({})",
-                components
-                    .iter()
-                    .map(|component| component.ty.canonical())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            SolType::Uint(bits) => write!(out, "uint{bits}").expect("writing to String"),
+            SolType::Int(bits) => write!(out, "int{bits}").expect("writing to String"),
+            SolType::Bool => out.push_str("bool"),
+            SolType::Address => out.push_str("address"),
+            SolType::Bytes => out.push_str("bytes"),
+            SolType::BytesN(size) => write!(out, "bytes{size}").expect("writing to String"),
+            SolType::StringType => out.push_str("string"),
+            SolType::Array(inner) => {
+                inner.push_canonical(out);
+                out.push_str("[]");
+            }
+            SolType::FixedArray(inner, size) => {
+                inner.push_canonical(out);
+                write!(out, "[{size}]").expect("writing to String");
+            }
+            SolType::Tuple(components) => {
+                push_types(out, components.iter().map(|component| &component.ty));
+            }
         }
     }
 }
 
-fn signature<'a>(name: &str, types: impl IntoIterator<Item = &'a SolType>) -> String {
-    let types = types
-        .into_iter()
-        .map(SolType::canonical)
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{name}({types})")
+fn push_types<'a>(out: &mut String, types: impl IntoIterator<Item = &'a SolType>) {
+    out.push('(');
+    for (index, ty) in types.into_iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        ty.push_canonical(out);
+    }
+    out.push(')');
+}
+
+pub(crate) fn signature<'a>(name: &str, types: impl IntoIterator<Item = &'a SolType>) -> String {
+    let mut out = String::from(name);
+    push_types(&mut out, types);
+    out
 }
 
 fn selector(signature: &str) -> FixedBytes<4> {
