@@ -152,8 +152,10 @@ fn large_and_nested_fixed_arrays_keep_length_without_unbounded_expansion() {
         assert!(rendered.len() < 10_000);
     }
     let schema = zod::render_zod_file(&ir);
-    assert!(schema.contains("z.array(z.array(z.boolean()).length(1000000000))"));
-    assert!(schema.contains(".length(100)"));
+    assert!(schema.contains("z.array(fixedArray(z.boolean(), 1000000000))"));
+    assert!(schema.contains("fixedArray(fixedArray(z.tuple(["));
+    assert_eq!(schema.matches("function fixedArray<").count(), 1);
+    assert!(schema.contains("z.array(item).length(size)"));
     assert!(schema.len() < 10_000);
 }
 
@@ -201,6 +203,32 @@ fn wagmi_hooks_use_exact_overloads_and_distinct_read_cache_keys() {
     assert!(rendered.contains("scopeKey: 'quote(uint16)'"));
     assert_eq!(rendered.matches("scopeKey:").count(), 2);
     assert!(!rendered.contains("abi: BookAbi,"));
+}
+
+#[test]
+fn repeated_event_signatures_keep_named_filters_and_emit_each_overload_once() {
+    let ir = parse_artifact(
+        "Book",
+        r#"{"abi":[
+        {"type":"event","name":"Moved","inputs":[{"name":"id","type":"uint256","indexed":true}]},
+        {"type":"event","name":"Moved","inputs":[{"name":"other","type":"uint","indexed":true}]},
+        {"type":"event","name":"Quote","inputs":[{"name":"id","type":"uint16","indexed":true}]},
+        {"type":"event","name":"Quote","inputs":[{"name":"id","type":"uint32","indexed":true}]},
+        {"type":"event","name":"Quote","inputs":[{"name":"value","type":"uint16","indexed":true}]}
+    ]}"#,
+    )
+    .unwrap();
+    for rendered in [
+        ethers::render_ethers_file(&ir),
+        ethers5::render_ethers5_file(&ir),
+    ] {
+        assert_eq!(rendered.matches("    Moved(").count(), 1);
+        assert_eq!(rendered.matches(r#""Quote(uint16)"("#).count(), 1);
+        assert_eq!(rendered.matches(r#""Quote(uint32)"("#).count(), 1);
+    }
+    let rendered = wagmi::render_wagmi_file(&ir);
+    assert_eq!(rendered.matches("eventName: 'Moved'").count(), 1);
+    assert_eq!(rendered.matches("log.eventName === 'Quote'").count(), 1);
 }
 
 #[test]

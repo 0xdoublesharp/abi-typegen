@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Keep handwritten files during cleanup, track stale bindings across output
   layouts, and preserve shared exports across consecutive ABI imports.
+- Correct case-only binding renames, handle compiler-versioned artifacts,
+  and preserve symlinks when updating shared Foundry configuration.
+- Let `fetch` skip unrelated invalid artifacts and accept `--contracts` and
+  `--exclude` for the other bindings included in shared exports.
 - Reject missing explicit configuration files and misspelled contract selections,
   honor TOML settings with Hardhat, and keep Foundry scaffolding out of Hardhat
   configuration. Hide explorer credentials in help and request failures.
@@ -20,6 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Bind Wagmi overloads to the correct selector and cache key. Preserve ethers
   method aliases across runner and address changes, use signature keys for
   overloaded event filters, and support partially named tuple inputs.
+- Preserve named filters for repeated event signatures and retain fixed array
+  lengths in Zod's parsed types.
 
 ### Performance
 

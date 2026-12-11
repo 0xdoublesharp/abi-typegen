@@ -186,6 +186,8 @@ events, use the full signature, such as `contract.filters["Quote(uint16)"](id)`.
 Wagmi binds each overloaded function hook to its exact ABI entry and uses
 distinct read cache keys. Its event hook for an overloaded name watches the
 contract and forwards decoded logs from all overloads of that name.
+Repeated copies of the same event signature keep the named filter in ethers
+and the topic filter in Wagmi, even if the parameter names differ.
 Wagmi read, write, and event hooks share one module namespace. Functions
 whose names differ only in casing or separators, such as `PREMIUM_PERIOD` and
 `premiumPeriod`, keep their original spelling in the hook name
@@ -289,8 +291,9 @@ accept web3's `Numbers` type (`number | bigint | string`).
 
 Python integer outputs use `int`. Other common mappings include Go
 `common.Address`, Rust `Address`/`Bytes`, and TypeScript hex-string address and
-byte values. Dynamic arrays and fixed arrays have target-specific forms; ethers
-fixed-size arrays are emitted as tuples.
+byte values. The viem, Wagmi, and ethers bindings represent fixed arrays of up
+to 256 elements as tuples. Larger dimensions use arrays with a literal length.
+Zod checks the length at runtime and preserves it in the parsed output type.
 
 ## Documentation and identifiers
 

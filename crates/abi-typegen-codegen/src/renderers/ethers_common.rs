@@ -57,18 +57,20 @@ pub(super) fn event_filters(events: &[AbiEvent], render: fn(&AbiEvent, &str) -> 
     if events.is_empty() {
         return String::new();
     }
-    let mut counts = HashMap::new();
-    for event in events {
-        *counts.entry(event.name.as_str()).or_insert(0) += 1;
-    }
+    let overloaded = super::overloaded_event_names(events);
+    let mut emitted = HashSet::new();
     let mut out = String::from("  filters: {\n");
     for event in events {
-        if counts[event.name.as_str()] > 1 {
-            let key = serde_json::to_string(&event.signature())
-                .expect("event signatures serialize as JSON strings");
-            out.push_str(&render(event, &key));
+        let key = if overloaded.contains(event.name.as_str()) {
+            serde_json::to_string(&event.signature())
+                .expect("event signatures serialize as JSON strings")
+                .into()
         } else {
-            out.push_str(&render(event, &event.name));
+            std::borrow::Cow::Borrowed(event.name.as_str())
+        };
+        if !emitted.contains(&key) {
+            out.push_str(&render(event, &key));
+            emitted.insert(key);
         }
     }
     out.push_str("  };\n");

@@ -1,5 +1,25 @@
 //! Target-specific renderers for code generation.
 
+use abi_typegen_core::types::AbiEvent;
+use std::collections::{HashMap, HashSet};
+
+// Merged ABIs can repeat an event with different parameter names. Only
+// distinct signatures make a name ambiguous to ethers and viem.
+fn overloaded_event_names(events: &[AbiEvent]) -> HashSet<&str> {
+    let mut previous = HashMap::new();
+    let mut overloaded = HashSet::new();
+    for event in events {
+        let name = event.name.as_str();
+        if let Some(other) = previous.insert(name, event)
+            && !overloaded.contains(name)
+            && other.signature() != event.signature()
+        {
+            overloaded.insert(name);
+        }
+    }
+    overloaded
+}
+
 /// C# contract bindings backed by Nethereum.
 pub mod csharp;
 /// Ethers v5 TypeScript contract interfaces.

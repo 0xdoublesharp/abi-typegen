@@ -185,13 +185,7 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             "// ── Event hooks ────────────────────────────────────────────────────────\n",
         );
 
-        let overloaded: HashSet<_> = ir
-            .events
-            .iter()
-            .zip(&event_hooks)
-            .filter(|(_, name)| name.is_none())
-            .map(|(event, _)| event.name.as_str())
-            .collect();
+        let overloaded = super::overloaded_event_names(&ir.events);
         for (ev, hook_name) in ir.events.iter().zip(&event_hooks) {
             // Overloaded events share one hook.
             let Some(hook_name) = hook_name else {
