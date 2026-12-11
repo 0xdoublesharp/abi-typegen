@@ -18,14 +18,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Read legacy mutability flags and compiler NatSpec error arrays, reject malformed
   ABI items and excessive type nesting, and handle integer aliases in native codecs.
 - Bind Wagmi overloads to the correct selector and cache key. Preserve ethers
-  method aliases across reconnects, use signature keys for overloaded event
-  filters, and support partially named tuple inputs.
+  method aliases across runner and address changes, use signature keys for
+  overloaded event filters, and support partially named tuple inputs.
 
 ### Performance
 
 - Share TypeScript ABI modules across targets, bound fixed-array expansion,
-  and coalesce file watcher bursts. Reuse the most recent parsed native ABI
-  for repeated calls and log decoding.
+  and coalesce file watcher bursts. Reuse up to four parsed native ABIs
+  across calls and log decoding within a shared input size limit.
 
 ### Security
 

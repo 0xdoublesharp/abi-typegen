@@ -179,7 +179,8 @@ and array inputs participate in signature naming. When aliases would collide wit
 another alias or an existing method name, the ethers renderer adds a numeric
 suffix. An ABI method that conflicts with an SDK member gets an `Fn` suffix,
 so `contract.connectFn()` calls a Solidity function named `connect` and
-`contract.connect(runner)` keeps its SDK behavior. For overloaded ethers
+`contract.connect(runner)` keeps its SDK behavior. Both `connect()` and `attach()`
+preserve generated aliases and contract types. For overloaded ethers
 events, use the full signature, such as `contract.filters["Quote(uint16)"](id)`.
 
 Wagmi binds each overloaded function hook to its exact ABI entry and uses

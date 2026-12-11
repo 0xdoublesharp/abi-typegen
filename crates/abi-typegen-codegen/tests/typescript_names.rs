@@ -80,7 +80,8 @@ fn ethers_keeps_sdk_methods_and_binds_colliding_aliases() {
     for rendered in [e5, e6] {
         assert!(rendered.contains("filtersFn(overrides?:"), "{rendered}");
         assert!(
-            rendered.contains("Contract.prototype.connect.call("),
+            rendered.contains("Contract.prototype.connect.call(")
+                && rendered.contains("Contract.prototype.attach.call("),
             "{rendered}"
         );
         assert!(
@@ -180,9 +181,12 @@ fn wagmi_hooks_use_exact_overloads_and_distinct_read_cache_keys() {
         {"type":"function","name":"quote","stateMutability":"view","inputs":[{"name":"id","type":"uint32"}],"outputs":[{"type":"bool"}]},
         {"type":"error","name":"BadPrice","inputs":[]},
         {"type":"function","name":"quote","stateMutability":"view","inputs":[{"name":"id","type":"uint16"}],"outputs":[{"type":"uint256"}]},
-        {"type":"function","name":"quote","stateMutability":"payable","inputs":[{"name":"id","type":"uint8"}],"outputs":[]}
+        {"type":"function","name":"quote","stateMutability":"payable","inputs":[{"name":"id","type":"uint8"}],"outputs":[]},
+        {"type":"error","name":"Expired","inputs":[]}
     ]}"#).unwrap();
     let rendered = wagmi::render_wagmi_file(&ir);
+    assert!(rendered.contains("const contractErrors = [BookAbi[1], BookAbi[4]] as const;"));
+    assert!(!rendered.contains("BookAbi.filter("));
     for (bits, index) in [(32, 0), (16, 2), (8, 3)] {
         let abi = format!("_useBookQuoteUint{bits}Abi");
         assert!(

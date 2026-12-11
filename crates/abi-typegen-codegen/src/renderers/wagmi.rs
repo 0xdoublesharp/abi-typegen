@@ -56,11 +56,18 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
     } else {
         HashMap::new()
     };
-    let has_errors = !ir.errors.is_empty();
-    if has_errors && !indices.is_empty() {
+    let mut error_refs = Vec::new();
+    if !indices.is_empty() && !ir.errors.is_empty() {
+        for (index, item) in ir.raw_abi.as_array().into_iter().flatten().enumerate() {
+            if item.get("type").and_then(serde_json::Value::as_str) == Some("error") {
+                error_refs.push(format!("{}Abi[{index}]", ir.name));
+            }
+        }
+    }
+    if !error_refs.is_empty() {
         out.push_str(&format!(
-            "\nconst contractErrors = {}Abi.filter(item => item.type === 'error');\n",
-            ir.name
+            "\nconst contractErrors = [{}] as const;\n",
+            error_refs.join(", ")
         ));
     }
     let abi_for_hook = |out: &mut String, f: &AbiFunction, hook_name: &str| {
@@ -69,7 +76,7 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             let signature = f.signature();
             if let Some(index) = indices.get(&signature) {
                 let name = format!("_{hook_name}Abi");
-                let errors = if has_errors {
+                let errors = if !error_refs.is_empty() {
                     ", ...contractErrors"
                 } else {
                     ""

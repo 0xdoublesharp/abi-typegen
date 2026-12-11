@@ -116,7 +116,7 @@ pub fn render_ethers5_file(ir: &ContractIr) -> String {
 
     let names = method_names(&ir.functions, ETHERS5_CONTRACT_MEMBERS);
     out.push_str(&format!(
-        "export interface {0}Contract extends ethers.Contract {{\n  connect(signerOrProvider: ethers.Signer | ethers.providers.Provider | string): {0}Contract;\n",
+        "export interface {0}Contract extends ethers.Contract {{\n  connect(signerOrProvider: ethers.Signer | ethers.providers.Provider | string): {0}Contract;\n  attach(addressOrName: string): {0}Contract;\n",
         ir.name
     ));
 
@@ -153,6 +153,7 @@ pub fn render_ethers5_file(ir: &ContractIr) -> String {
             out.push_str(&format!("      {}: contract[{}],\n", name, signature));
         }
         out.push_str("      connect: (next: ethers.Signer | ethers.providers.Provider | string) => attachAliases(ethers.Contract.prototype.connect.call(contract, next)),\n");
+        out.push_str("      attach: (next: string) => attachAliases(ethers.Contract.prototype.attach.call(contract, next)),\n");
         out.push_str("    });\n");
         out.push_str(&format!(
             "    return contract as unknown as {}Contract;\n",

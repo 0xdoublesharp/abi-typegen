@@ -14,6 +14,7 @@ const address = '0x0000000000000000000000000000000000000011';
 const other = '0x0000000000000000000000000000000000000022';
 const abi = [
   { type: 'function', name: 'connect', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
+  { type: 'function', name: 'attach', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
   { type: 'event', name: 'Quoted', inputs: [{ name: 'id', type: 'uint16', indexed: true }] },
   { type: 'event', name: 'Quoted', inputs: [{ name: 'id', type: 'uint32', indexed: true }] },
   { type: 'function', name: 'quote', stateMutability: 'view', inputs: [{ name: 'amount', type: 'uint256' }], outputs: [{ type: 'uint256' }] },
@@ -101,6 +102,13 @@ try {
     assert.equal(calls.at(-1), iface.encodeFunctionData('connect()', []));
     await reconnected.quoteAddress(other);
     assert.equal(calls.at(-1), iface.encodeFunctionData('quote(address)', [other]));
+    const moved = reconnected.attach(other).connect(runner);
+    assert.equal(target === 'ethers' ? await moved.getAddress() : moved.address, other);
+    assert.equal(target === 'ethers' ? await contract.getAddress() : contract.address, address);
+    await moved.attachFn();
+    assert.equal(calls.at(-1), iface.encodeFunctionData('attach()', []));
+    await moved.quoteAddress(address);
+    assert.equal(calls.at(-1), iface.encodeFunctionData('quote(address)', [address]));
     for (const signature of ['Quoted(uint16)', 'Quoted(uint32)']) {
       const selected = reconnected.filters[signature](7);
       const actual = target === 'ethers' ? await selected.getTopicFilter() : selected.topics;
