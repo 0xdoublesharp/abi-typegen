@@ -13,6 +13,98 @@ fn echo_abi(ty: &str) -> String {
 }
 
 #[test]
+fn canonical_signatures_match_overloads_with_nested_integer_aliases() {
+    let abi = r#"[
+        {"type":"function","name":"send","inputs":[{"type":"bool"}],"outputs":[]},
+        {"type":"function","name":"send","inputs":[{"type":"tuple[]","components":[{"type":"uint[1]"},{"type":"int"}]}],"outputs":[{"type":"int"}]},
+        {"type":"error","name":"Failed","inputs":[{"type":"uint"}]},
+        {"type":"event","name":"Sent","anonymous":false,"inputs":[{"type":"int","indexed":true}]}
+    ]"#;
+    let negative = B256::repeat_byte(0xff);
+    let signature = "send((uint256[1],int256)[])";
+    let args = [Value::Seq(vec![Value::Seq(vec![
+        Value::Seq(vec![Value::Word(B256::ZERO)]),
+        Value::Word(negative),
+    ])])];
+    let call = codec::encode(abi, signature, &args).expect("tuple array overload");
+    assert_eq!(&call[..4], &keccak256(signature)[..4]);
+    assert_eq!(&call[100..], negative.as_slice());
+    assert_eq!(
+        codec::decode(abi, signature, negative.as_slice()).expect("signed return"),
+        Value::Seq(vec![Value::Word(negative)])
+    );
+    let other = codec::encode(abi, "send(bool)", &[Value::Bool(true)]).expect("other overload");
+    assert_eq!(&other[..4], &keccak256("send(bool)")[..4]);
+    let mut error = keccak256("Failed(uint256)")[..4].to_vec();
+    error.extend_from_slice(negative.as_slice());
+    assert_eq!(
+        codec::decode_error(abi, "Failed(uint256)", &error).expect("error selector"),
+        Value::Seq(vec![Value::Word(negative)])
+    );
+    let topics = [keccak256("Sent(int256)"), negative];
+    assert_eq!(
+        codec::decode_event(abi, "Sent(int256)", &topics, &[]).expect("event selector"),
+        Value::Seq(vec![Value::Word(negative)])
+    );
+}
+
+#[test]
+fn canonical_signatures_use_numeric_widths_and_array_lengths() {
+    let abi = echo_abi("uint08[02]");
+    let arg = Value::Seq(vec![Value::Word(B256::ZERO); 2]);
+    let call = codec::encode(&abi, "echo(uint8[2])", &[arg]).expect("canonical uint8 array");
+    assert_eq!(&call[..4], &keccak256("echo(uint8[2])")[..4]);
+    assert_eq!(&call[4..], &[0; 64]);
+}
+
+#[test]
+fn omitted_item_fields_use_the_generators_defaults() {
+    let abi = r#"[
+        {"type":"function","name":"run"},
+        {"type":"event","name":"Done"},
+        {"type":"constructor"},
+        {"type":"error","name":"Stopped"}
+    ]"#;
+    assert_eq!(
+        codec::encode(abi, "run()", &[]).expect("no inputs"),
+        keccak256("run()")[..4]
+    );
+    assert_eq!(
+        codec::decode(abi, "run()", &[]).expect("no outputs"),
+        Value::Seq(vec![])
+    );
+    assert_eq!(
+        codec::decode_event(abi, "Done()", &[keccak256("Done()")], &[]).expect("named event"),
+        Value::Seq(vec![])
+    );
+    assert!(codec::decode_event(abi, "Done()", &[], &[]).is_err());
+    assert_eq!(
+        codec::encode_constructor(abi, &[0x60], &[]).expect("no constructor inputs"),
+        [0x60]
+    );
+    assert_eq!(
+        codec::decode_error(abi, "Stopped()", &keccak256("Stopped()")[..4]).expect("empty error"),
+        Value::Seq(vec![])
+    );
+    let malformed = r#"[{"type":"function","name":"run","inputs":null}]"#;
+    assert!(codec::encode(malformed, "run()", &[]).is_err());
+}
+
+#[test]
+fn depth_is_checked_even_when_the_outer_array_is_empty() {
+    let ty = format!("uint{}", "[]".repeat(65));
+    let abi = echo_abi(&ty);
+    let signature = format!("echo(uint256{})", "[]".repeat(65));
+    let mut data = [0; 64];
+    data[31] = 32;
+    let encode = codec::encode(&abi, &signature, &[Value::Seq(vec![])]).expect_err("encode");
+    let decode = codec::decode(&abi, &signature, &data).expect_err("decode");
+    for failure in [encode, decode] {
+        assert_eq!(failure.to_string(), "ABI nesting exceeds 64");
+    }
+}
+
+#[test]
 fn external_function_values_encode_address_and_selector_as_bytes24() {
     let abi = echo_abi("function");
     let mut payload = Address::repeat_byte(0x12).to_vec();
