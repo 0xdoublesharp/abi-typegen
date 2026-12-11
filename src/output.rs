@@ -2,14 +2,45 @@
 
 use super::{GENERATED_TARGET_DIRS, is_generated_filename};
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 /// TypeScript targets share the same ABI module in memory.
 pub(super) type Files = BTreeMap<String, Rc<String>>;
+
+pub(super) enum Change {
+    Add,
+    Modify,
+    Rename(PathBuf),
+}
+
+impl Change {
+    pub(super) fn status(&self) -> char {
+        match self {
+            Self::Add => 'A',
+            Self::Modify => 'M',
+            Self::Rename(_) => 'R',
+        }
+    }
+
+    pub(super) fn write(self, path: &Path, content: &str) -> Result<()> {
+        write_file(path, content, !matches!(self, Self::Add))?;
+        // On APFS replacing an existing destination can keep its old spelling.
+        if let Self::Rename(previous) = self {
+            fs::rename(&previous, path).with_context(|| {
+                format!(
+                    "cannot rename '{}' to '{}'",
+                    previous.display(),
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn reject_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -28,21 +59,24 @@ pub(super) fn changes<'a>(
     out_dir: &Path,
     files: &'a Files,
     for_write: bool,
-) -> Result<Vec<(char, &'a str)>> {
+) -> Result<Vec<(Change, &'a str)>> {
     let mut changes = Vec::new();
     let mut previous_dir = None;
+    let mut spellings = HashSet::new();
     for (name, content) in files {
-        if let Some((dir, _)) = name.split_once('/')
-            && previous_dir != Some(dir)
-        {
-            reject_symlink(&out_dir.join(dir))?;
+        let (dir, leaf) = name.split_once('/').unwrap_or(("", name));
+        if previous_dir != Some(dir) {
+            if !dir.is_empty() {
+                reject_symlink(&out_dir.join(dir))?;
+            }
+            spellings.clear();
             previous_dir = Some(dir);
         }
         let path = out_dir.join(name);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                changes.push(('A', name.as_str()));
+                changes.push((Change::Add, name.as_str()));
                 continue;
             }
             Err(error) => {
@@ -52,15 +86,35 @@ pub(super) fn changes<'a>(
         if !metadata.is_file() {
             bail!("cannot read '{}': expected a regular file", path.display());
         }
-        if metadata.len() != content.len() as u64
+        // A successful metadata lookup alone cannot establish the filename's
+        // exact spelling on a case-insensitive filesystem. Scan once per dir.
+        if spellings.is_empty() {
+            for entry in fs::read_dir(out_dir.join(dir))? {
+                if let Ok(filename) = entry?.file_name().into_string() {
+                    spellings.insert(filename);
+                }
+            }
+        }
+        let change = if !spellings.contains(leaf) {
+            let old = spellings
+                .iter()
+                .find(|entry| entry.eq_ignore_ascii_case(leaf))
+                .with_context(|| {
+                    format!("cannot determine original name of '{}'", path.display())
+                })?;
+            Change::Rename(path.with_file_name(old))
+        } else if metadata.len() != content.len() as u64
             || !matches_content(&path, content.as_bytes())
                 .with_context(|| format!("cannot read '{}'", path.display()))?
         {
-            if for_write && metadata.permissions().readonly() {
-                bail!("cannot write '{}': file is read-only", path.display());
-            }
-            changes.push(('M', name.as_str()));
+            Change::Modify
+        } else {
+            continue;
+        };
+        if for_write && metadata.permissions().readonly() {
+            bail!("cannot write '{}': file is read-only", path.display());
         }
+        changes.push((change, name.as_str()));
     }
     Ok(changes)
 }

@@ -147,6 +147,12 @@ enum Commands {
         /// Artifacts directory to write into (default: from foundry.toml or "out/")
         #[arg(long)]
         artifacts: Option<PathBuf>,
+        /// Limit companion bindings by contract name (the import is always included)
+        #[arg(long, value_delimiter = ',')]
+        contracts: Vec<String>,
+        /// Exclude companion contracts by comma-separated glob patterns
+        #[arg(long)]
+        exclude: Option<String>,
         /// Overwrite an existing artifact without error
         #[arg(long)]
         force: bool,
@@ -249,9 +255,13 @@ fn run(cli: Cli) -> Result<()> {
             api_key,
             file,
             artifacts,
+            contracts,
+            exclude,
             force,
         } => {
             let mut config = load()?;
+            apply_contracts(&mut config, &contracts)?;
+            apply_exclude(&mut config, &exclude);
             if let Some(a) = artifacts {
                 config.artifacts_dir = a;
             }
@@ -340,26 +350,26 @@ fn run_fetch(source: FetchSource<'_>, name: &str, config: &Config, force: bool) 
 
     // Rebuild shared indexes for the project, including this explicit import.
     // Validate the combined selection before replacing even a forced artifact.
-    let mut selection = config.clone();
-    if !selection.contracts.is_empty() && !selection.contracts.iter().any(|n| n == name) {
-        selection.contracts.push(name.to_owned());
+    let mut selection = config.contracts.clone();
+    if !selection.is_empty() && !selection.iter().any(|n| n == name) {
+        selection.push(name.to_owned());
     }
     let mut artifacts = if config.artifacts_dir.try_exists()? {
-        discover_artifacts(&config.artifacts_dir, &selection.contracts)?
+        discover_artifacts(&config.artifacts_dir, &selection)?
     } else {
         Vec::new()
     };
     artifacts.retain(|(other, path)| {
-        path != &dest && (other == name || !is_excluded(other, &config.exclude))
+        path != &dest && (other == name || !artifact_excluded(other, path, &config.exclude))
     });
     artifacts.push((name.to_owned(), dest.clone()));
     artifacts.sort();
-    validate_selection(&artifacts)?;
-    let files = render_artifacts(config, &artifacts, Some(ir))?;
+    resolve_artifacts(&mut artifacts, Some(name), false)?;
+    let (files, count) = render_artifacts(config, &artifacts, Some(ir))?;
     let changes = output::changes(&config.out_dir, &files, true)?;
     output::write_file(&dest, &json, force)?;
     println!("abi-typegen: fetched {} → {}", name, dest.display());
-    write_generation(config, &files, changes, &[], artifacts.len())
+    write_generation(config, &files, changes, &[], count)
 }
 
 fn multi_target_out_dir(base_out_dir: &Path, target: &Target) -> PathBuf {
@@ -590,6 +600,14 @@ fn is_generated_filename(filename: &str) -> bool {
         .any(|ext| filename.ends_with(ext))
 }
 
+fn artifact_excluded(name: &str, path: &Path, exclude: &[String]) -> bool {
+    is_excluded(name, exclude)
+        || path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem != name && is_excluded(stem, exclude))
+}
+
 fn filter_excluded_artifacts(
     artifacts: Vec<(String, PathBuf)>,
     exclude: &[String],
@@ -600,14 +618,18 @@ fn filter_excluded_artifacts(
 
     artifacts
         .into_iter()
-        .filter(|(name, _)| !is_excluded(name, exclude))
+        .filter(|(name, path)| !artifact_excluded(name, path, exclude))
         .collect()
 }
 
 fn selected_artifacts(config: &Config) -> Result<Vec<(String, PathBuf)>> {
+    select_for_generation(config, false)
+}
+
+fn select_for_generation(config: &Config, clean: bool) -> Result<Vec<(String, PathBuf)>> {
     let artifacts = discover_artifacts(&config.artifacts_dir, &config.contracts)?;
-    let artifacts = filter_excluded_artifacts(artifacts, &config.exclude);
-    validate_selection(&artifacts)?;
+    let mut artifacts = filter_excluded_artifacts(artifacts, &config.exclude);
+    resolve_artifacts(&mut artifacts, None, clean)?;
     for contract in &config.contracts {
         if !is_excluded(contract, &config.exclude)
             && artifacts
@@ -623,20 +645,68 @@ fn selected_artifacts(config: &Config) -> Result<Vec<(String, PathBuf)>> {
     Ok(artifacts)
 }
 
-fn validate_selection(artifacts: &[(String, PathBuf)]) -> Result<()> {
-    for (name, path) in artifacts {
-        validate_contract_name(name)
-            .with_context(|| format!("invalid artifact name in '{}'", path.display()))?;
-    }
-    for pair in artifacts.windows(2) {
-        if pair[0].0 == pair[1].0 {
+// Never pick an arbitrary ABI when several compiler versions produced the
+// same name. A plain artifact next to versioned siblings is authoritative.
+fn resolve_artifacts(
+    artifacts: &mut Vec<(String, PathBuf)>,
+    import: Option<&str>,
+    clean: bool,
+) -> Result<()> {
+    let mut skip = HashSet::new();
+    for group in artifacts.chunk_by(|a, b| a.0 == b.0) {
+        let (name, path) = &group[0];
+        let companion = import.is_some_and(|import| import != name);
+        if let Err(error) = validate_contract_name(name) {
+            if !companion {
+                return Err(error)
+                    .with_context(|| format!("invalid artifact name in '{}'", path.display()));
+            }
+            eprintln!("abi-typegen: skipping '{}': {error}", path.display());
+            skip.extend(group.iter().map(|(_, p)| p.clone()));
+            continue;
+        }
+        if group.len() == 1 {
+            continue;
+        }
+        if import != Some(name) && group.iter().all(|(_, p)| p.parent() == path.parent()) {
+            if let Some((_, plain)) = group
+                .iter()
+                .find(|(_, p)| p.file_stem() == Some(name.as_ref()))
+            {
+                skip.extend(
+                    group
+                        .iter()
+                        .filter(|(_, p)| p != plain)
+                        .map(|(_, p)| p.clone()),
+                );
+                continue;
+            }
+            let reason = format!(
+                "multiple compiler versions of '{name}' in '{}'; use --exclude to leave one version",
+                path.parent().unwrap_or(Path::new(".")).display()
+            );
+            if clean {
+                anyhow::bail!("cannot clean: {reason}");
+            }
+            eprintln!("abi-typegen: skipping {reason}");
+        } else if companion {
+            eprintln!(
+                "abi-typegen: skipping duplicate contract '{name}' in '{}' and '{}'",
+                path.display(),
+                group[1].1.display()
+            );
+        } else {
             anyhow::bail!(
                 "duplicate contract name '{}' in '{}' and '{}'",
-                pair[0].0,
-                pair[0].1.display(),
-                pair[1].1.display()
+                name,
+                path.display(),
+                group[1].1.display()
             );
         }
+        skip.extend(group.iter().map(|(_, p)| p.clone()));
+    }
+    if !skip.is_empty() {
+        artifacts.retain(|(_, path)| !skip.contains(path));
     }
     Ok(())
 }
@@ -649,27 +719,27 @@ fn run_generate(config: &Config, clean: bool) -> Result<()> {
         );
     }
 
-    let artifacts = selected_artifacts(config)?;
+    let artifacts = select_for_generation(config, clean)?;
     // Read and parse each artifact once, and render every target before writing.
-    let files = render_artifacts(config, &artifacts, None)?;
+    let (files, count) = render_artifacts(config, &artifacts, None)?;
     let changes = output::changes(&config.out_dir, &files, true)?;
     let stale = if clean {
         output::stale_files(&config.out_dir, &files)?
     } else {
         Vec::new()
     };
-    write_generation(config, &files, changes, &stale, artifacts.len())
+    write_generation(config, &files, changes, &stale, count)
 }
 
 fn write_generation(
     config: &Config,
     files: &output::Files,
-    changes: Vec<(char, &str)>,
+    changes: Vec<(output::Change, &str)>,
     stale: &[String],
     count: usize,
 ) -> Result<()> {
-    for (status, name) in changes {
-        output::write_file(&config.out_dir.join(name), &files[name], status == 'M')?;
+    for (change, name) in changes {
+        change.write(&config.out_dir.join(name), &files[name])?;
     }
     output::clean(&config.out_dir, stale)?;
 
@@ -687,7 +757,8 @@ fn render_artifacts(
     config: &Config,
     artifacts: &[(String, PathBuf)],
     mut fetched: Option<ContractIr>,
-) -> Result<output::Files> {
+) -> Result<(output::Files, usize)> {
+    let importing = fetched.is_some();
     let mut files = output::Files::new();
     let mut owners = std::collections::HashMap::new();
     let mut namespace_owners = std::collections::HashMap::new();
@@ -696,7 +767,14 @@ fn render_artifacts(
     for (name, path) in artifacts {
         let ir = match fetched.take_if(|ir| ir.name == *name) {
             Some(ir) => ir,
-            None => read_artifact(name, path)?,
+            None => match read_artifact(name, path) {
+                Ok(ir) => ir,
+                Err(error) if importing => {
+                    eprintln!("abi-typegen: skipping '{name}': {error:#}");
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
         let mut abi = None;
         for (prefix, target_config) in &outputs {
@@ -834,7 +912,7 @@ fn render_artifacts(
             );
         }
     }
-    Ok(files)
+    Ok((files, contract_names.len()))
 }
 
 fn read_artifact(name: &str, path: &Path) -> Result<abi_typegen_core::types::ContractIr> {
@@ -910,6 +988,7 @@ fn discover_artifacts_in_dir(
             if filename.ends_with(".dbg.json") || contract_name.is_empty() {
                 continue;
             }
+            let contract_name = artifact_contract_name(contract_name);
             if filter.is_empty() || filter.contains(contract_name) {
                 results.push((contract_name.to_string(), artifact_path));
             }
@@ -917,6 +996,23 @@ fn discover_artifacts_in_dir(
     }
 
     Ok(())
+}
+
+// Foundry can suffix the filename with a compiler version. Only recognize
+// exactly three numeric components so other invalid names remain errors.
+fn artifact_contract_name(stem: &str) -> &str {
+    if let Some((name, version)) = stem.split_once('.') {
+        let mut parts = version.split('.');
+        if (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        }) && parts.next().is_none()
+        {
+            return name;
+        }
+    }
+    stem
 }
 
 // Excluded from coverage: creates a blocking OS file watcher that can't be
@@ -1009,7 +1105,21 @@ wrappers = true
 contracts = []
 "#;
 
-    if config_path.exists() {
+    // A project may deliberately link its shared Foundry configuration.
+    // Stage the update beside the target and preserve the link itself.
+    let resolved = config_path
+        .is_symlink()
+        .then(|| {
+            config_path.canonicalize().with_context(|| {
+                format!(
+                    "cannot resolve configuration symlink '{}'",
+                    config_path.display()
+                )
+            })
+        })
+        .transpose()?;
+    let config_path = resolved.as_deref().unwrap_or(config_path);
+    if config_path.try_exists()? {
         let content = std::fs::read_to_string(config_path)?;
         let document: toml::Table = toml::from_str(&content)
             .with_context(|| format!("cannot parse '{}'", config_path.display()))?;
@@ -1091,10 +1201,10 @@ fn run_diff(config: &Config) -> Result<()> {
 }
 
 fn collect_diff_entries(config: &Config, artifacts: &[(String, PathBuf)]) -> Result<Vec<String>> {
-    let files = render_artifacts(config, artifacts, None)?;
+    let (files, _) = render_artifacts(config, artifacts, None)?;
     let mut diffs: Vec<_> = output::changes(&config.out_dir, &files, false)?
         .into_iter()
-        .map(|(status, name)| format!("{status} {name}"))
+        .map(|(change, name)| format!("{} {name}", change.status()))
         .collect();
     diffs.extend(
         output::stale_files(&config.out_dir, &files)?

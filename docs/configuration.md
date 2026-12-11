@@ -27,7 +27,8 @@ exclude = ["*Test", "*Mock"]
 `[profile.default].out` is the compiled artifact directory.
 `[abi-typegen].out` is the generated binding directory. The parser reads the
 `default` Foundry profile; use `--artifacts` when building into a different path.
-`abi-typegen init` adds an `[abi-typegen]` scaffold to `foundry.toml`.
+`abi-typegen init` adds an `[abi-typegen]` scaffold to `foundry.toml`. If
+the file is a symlink, `init` updates the shared target and preserves the link.
 
 | Setting     | Default           | Meaning                                                           |
 | ----------- | ----------------- | ----------------------------------------------------------------- |
@@ -107,7 +108,10 @@ abi-typegen generate \
 
 Generation validates the selected artifacts and renders the output before writing
 or cleaning. Invalid artifacts and duplicate output names fail without modifying
-existing generated files. Unchanged files are not rewritten.
+existing generated files. Output filenames must be unique even when compared
+without regard to case, so projects work on both case-sensitive and
+case-insensitive filesystems. Generation corrects case-only renames and leaves
+unchanged files in place.
 
 Use separate commands for updating files and checking them:
 
@@ -128,6 +132,12 @@ at the exact paths it produces.
 An allowlist entry that matches no artifact fails generation and checks unless
 excluded. Artifact filenames must use Solidity contract identifiers. Discovery
 accepts a symlink for the artifact root and skips links inside it.
+
+For a compiler-versioned file such as `IERC20.0.8.19.json`, select the contract
+as `IERC20`. A sibling `IERC20.json` takes precedence. If several versions exist
+without a plain file, generation warns and skips that contract. An explicit
+selection or `--clean` stops until you resolve the ambiguity. For example, pass
+`--exclude IERC20.0.8.19` to omit that version.
 
 ## Hardhat plugin
 
@@ -181,6 +191,12 @@ artifacts. This keeps shared exports such as `index.ts` and `mod.rs` current
 across successive imports. The explicit import is included for that run. Update
 any allowlist or exclusions to include it in future runs.
 
+Use `--contracts` or `--exclude` to narrow the other bindings included in the
+shared exports. For example, `--contracts Token` imports just `Token`. An
+invalid or duplicate unrelated artifact produces a warning and is skipped.
+An invalid import or a collision with the imported contract stops the command
+before it replaces the saved artifact.
+
 ```sh
 abi-typegen fetch --name Token --network mainnet 0x0000000000000000000000000000000000000001
 abi-typegen fetch --name Token --file ./Token.abi.json
@@ -197,6 +213,8 @@ Local input can be a raw ABI array or an artifact object containing an `abi` fie
 | `--url <url>`        | Etherscan-compatible API endpoint; overrides `--network` |
 | `--api-key <key>`    | Explorer API key; also read from `ETHERSCAN_API_KEY`     |
 | `--artifacts <path>` | Where to save the artifact                               |
+| `--contracts <names>` | Select other bindings by name, repeated or comma-separated |
+| `--exclude <globs>`   | Skip other contracts that match comma-separated patterns |
 | `--force`            | Permit replacing an existing artifact                    |
 
 Set target/output options in `[abi-typegen]` for `fetch`; it has no `--target` or

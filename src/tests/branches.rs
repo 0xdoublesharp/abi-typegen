@@ -515,7 +515,8 @@ fn multi_target_abi_is_rendered_once_per_contract() {
     let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
     config.targets = vec![Target::Viem, Target::Zod, Target::Wagmi];
     write_target_matrix_artifact(&config.artifacts_dir, "Token");
-    let files = render_artifacts(&config, &selected_artifacts(&config).unwrap(), None).unwrap();
+    let (files, _) =
+        render_artifacts(&config, &selected_artifacts(&config).unwrap(), None).unwrap();
     for target in ["zod", "wagmi"] {
         assert!(Rc::ptr_eq(
             &files["viem/Token.abi.ts"],
@@ -662,6 +663,134 @@ fn missing_or_empty_contract_names_cannot_replace_a_valid_selection() {
 }
 
 #[test]
+fn versioned_artifacts_use_plain_names_and_never_guess_between_compilers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    write_target_matrix_artifact(&config.artifacts_dir, "Keep");
+    let dir = config.artifacts_dir.join("IERC20.sol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("IERC20.0.8.19.json");
+    std::fs::write(&first, TARGET_MATRIX_ARTIFACT_JSON).unwrap();
+    config.contracts = vec!["IERC20".into()];
+    run_generate(&config, false).unwrap();
+    run_check(&config).unwrap();
+    assert_file_contains(&config.out_dir.join("IERC20.abi.ts"), "balanceOf");
+    assert_eq!(
+        collect_json_summaries(&config).unwrap()[0]["name"],
+        "IERC20"
+    );
+    std::fs::write(dir.join("IERC20.0.8.20.json"), r#"{"abi":[]}"#).unwrap();
+    assert!(selected_artifacts(&config).is_err());
+    config.contracts.clear();
+    assert_eq!(selected_artifacts(&config).unwrap().len(), 1);
+    assert!(run_generate(&config, true).is_err());
+    assert!(config.out_dir.join("IERC20.abi.ts").exists());
+    config.exclude = vec!["IERC20.0.8.20".into()];
+    run_generate(&config, true).unwrap();
+    assert_file_contains(&config.out_dir.join("IERC20.abi.ts"), "balanceOf");
+    config.exclude.clear();
+    std::fs::write(dir.join("IERC20.json"), r#"{"abi":[]}"#).unwrap();
+    run_generate(&config, true).unwrap();
+    run_check(&config).unwrap();
+    assert_file_contains(&config.out_dir.join("IERC20.abi.ts"), "IERC20Abi = []");
+    for name in ["Bad.0.1", "Bad.1..2", "Bad.v0.1.2", "Bad.1.2.3.4"] {
+        assert_eq!(artifact_contract_name(name), name);
+    }
+}
+
+#[test]
+fn fetch_skips_invalid_or_ambiguous_companions_but_rejects_import_collisions() {
+    let root = tempfile::tempdir().unwrap();
+    let config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    let input = root.path().join("abi.json");
+    std::fs::write(&input, "[]").unwrap();
+    write_target_matrix_artifact(&config.artifacts_dir, "Keep");
+    write_target_matrix_artifact(&config.artifacts_dir, "Bad-Name");
+    for folder in ["a", "b"] {
+        write_target_matrix_artifact(&config.artifacts_dir.join(folder), "Clash");
+    }
+    write_target_matrix_artifact(&config.artifacts_dir, "Invalid");
+    std::fs::write(
+        fetch::artifact_path(&config.artifacts_dir, "Invalid"),
+        "bad JSON",
+    )
+    .unwrap();
+    run_fetch(FetchSource::File(&input), "Token", &config, false).unwrap();
+    let index = std::fs::read_to_string(config.out_dir.join("index.ts")).unwrap();
+    assert!(index.contains("Token") && index.contains("Keep"));
+    assert!(!index.contains("Clash") && !index.contains("Invalid") && !index.contains("Bad-Name"));
+    assert!(run_generate(&config, false).is_err());
+    assert!(run_fetch(FetchSource::File(&input), "Clash", &config, false).is_err());
+    assert!(!fetch::artifact_path(&config.artifacts_dir, "Clash").exists());
+    assert_eq!(
+        std::fs::read_to_string(config.out_dir.join("index.ts")).unwrap(),
+        index
+    );
+}
+
+#[test]
+fn fetch_accepts_companion_filters_and_always_includes_the_import() {
+    let root = tempfile::tempdir().unwrap();
+    let artifacts = root.path().join("out");
+    for name in ["Keep", "Skip", "Extra"] {
+        write_target_matrix_artifact(&artifacts, name);
+    }
+    let config = root.path().join("test.toml");
+    let generated = root.path().join("generated");
+    std::fs::write(&config, format!("[abi-typegen]\nout = {generated:?}\n")).unwrap();
+    let input = root.path().join("abi.json");
+    std::fs::write(&input, "[]").unwrap();
+    let cli = Cli::try_parse_from([
+        "abi-typegen",
+        "--config",
+        config.to_str().unwrap(),
+        "fetch",
+        "--artifacts",
+        artifacts.to_str().unwrap(),
+        "--name",
+        "Token",
+        "--file",
+        input.to_str().unwrap(),
+        "--contracts",
+        "Keep,Skip",
+        "--exclude",
+        "Skip,Token",
+    ])
+    .unwrap();
+    run(cli).unwrap();
+    let index = std::fs::read_to_string(generated.join("index.ts")).unwrap();
+    assert!(index.contains("Token") && index.contains("Keep"));
+    assert!(!index.contains("Skip") && !index.contains("Extra"));
+}
+
+#[cfg(unix)]
+#[test]
+fn init_preserves_relative_symlinks_and_reports_dangling_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("foundry.toml");
+    let shared = root.path().join("shared.toml");
+    std::os::unix::fs::symlink("shared.toml", &config).unwrap();
+    let error = run_init(&config).unwrap_err();
+    assert!(error.to_string().contains("configuration symlink"));
+    assert!(config.is_symlink() && !shared.exists());
+    std::fs::write(&shared, "[profile.default]\n").unwrap();
+    run_init(&config).unwrap();
+    run_init(&config).unwrap();
+    assert!(config.is_symlink());
+    let updated = std::fs::read_to_string(&shared).unwrap();
+    assert!(updated.starts_with("[profile.default]"));
+    assert_eq!(updated.matches("[abi-typegen]").count(), 1);
+}
+
+#[test]
 fn fetching_two_contracts_preserves_shared_indexes_and_checks_collisions_before_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
@@ -714,8 +843,27 @@ fn clean_handles_case_only_contract_renames_and_rejects_ambiguous_output() {
     run_generate(&config, true).unwrap();
     std::fs::remove_file(config.artifacts_dir.join("Book.sol/Book.json")).unwrap();
     write_target_matrix_artifact(&config.artifacts_dir, "BOOK");
+    assert!(run_check(&config).is_err());
     run_generate(&config, true).unwrap();
     assert_file_contains(&config.out_dir.join("BOOK.abi.ts"), "export const BOOKAbi");
+    let names: HashSet<_> = std::fs::read_dir(&config.out_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        names.contains("BOOK.abi.ts") && names.contains("BOOK.viem.ts"),
+        "{names:?}"
+    );
+    assert!(!names.contains("Book.abi.ts") && !names.contains("Book.viem.ts"));
+    run_check(&config).unwrap();
+    // A case-only mismatch must also be noticed if the contents match.
+    std::fs::rename(
+        config.out_dir.join("BOOK.abi.ts"),
+        config.out_dir.join("Book.abi.ts"),
+    )
+    .unwrap();
+    assert!(run_check(&config).is_err());
+    run_generate(&config, true).unwrap();
     run_check(&config).unwrap();
     write_target_matrix_artifact(&config.artifacts_dir.join("duplicate"), "Book");
     assert!(run_generate(&config, true).is_err());
