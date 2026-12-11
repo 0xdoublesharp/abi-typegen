@@ -927,3 +927,16 @@ fn native_targets_embed_selectors_for_the_erc20_fixture() {
         );
     }
 }
+
+#[test]
+fn fetch_help_does_not_print_environment_secrets() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_abi-typegen"))
+        .env("ETHERSCAN_API_KEY", "example-private-key")
+        .args(["fetch", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("ETHERSCAN_API_KEY"));
+    assert!(!help.contains("example-private-key"));
+}

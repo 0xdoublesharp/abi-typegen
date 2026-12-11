@@ -1,14 +1,16 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 mod fetch;
+mod output;
 
-use abi_typegen_codegen::{barrel, generate_contract_files};
+use abi_typegen_codegen::{abi_writer, barrel, generate_target_files};
 use abi_typegen_config::{Config, EXPECTED_TARGETS, Target, parse_target, validate_package};
-use abi_typegen_core::parser::parse_artifact;
+use abi_typegen_core::{parser::parse_artifact, types::ContractIr};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[derive(Parser)]
 #[command(
@@ -110,7 +112,7 @@ enum Commands {
     #[command(name = "forge-install")]
     ForgeInstall {
         /// Shell type: bash, zsh, or fish
-        #[arg(long, default_value = "bash")]
+        #[arg(long, default_value = "bash", value_parser = ["bash", "zsh", "fish"])]
         shell: String,
     },
     /// Fetch a contract ABI from a block explorer (or a local file) and generate
@@ -140,7 +142,7 @@ enum Commands {
         #[arg(long, default_value = "mainnet")]
         network: String,
         /// Block explorer API key (or set ETHERSCAN_API_KEY env var)
-        #[arg(long, env = "ETHERSCAN_API_KEY")]
+        #[arg(long, env = "ETHERSCAN_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
         /// Artifacts directory to write into (default: from foundry.toml or "out/")
         #[arg(long)]
@@ -163,7 +165,11 @@ fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let config_path = resolve_config_path(&cli.config, cli.hardhat);
+    let config_path = cli
+        .config
+        .as_deref()
+        .unwrap_or_else(|| Path::new("foundry.toml"));
+    let load = || load_config(config_path, cli.hardhat, cli.config.is_some());
 
     match cli.command {
         Commands::Generate {
@@ -177,9 +183,9 @@ fn run(cli: Cli) -> Result<()> {
             check,
             clean,
         } => {
-            let mut config = load_config(&config_path, cli.hardhat)?;
+            let mut config = load()?;
             apply_overrides(&mut config, artifacts, out, target, no_wrappers, package)?;
-            apply_contracts(&mut config, &contracts);
+            apply_contracts(&mut config, &contracts)?;
             apply_exclude(&mut config, &exclude);
 
             if check {
@@ -189,7 +195,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Commands::Watch { artifacts } => {
-            let mut config = load_config(&config_path, cli.hardhat)?;
+            let mut config = load()?;
             if let Some(a) = artifacts {
                 config.artifacts_dir = a;
             }
@@ -204,9 +210,9 @@ fn run(cli: Cli) -> Result<()> {
             contracts,
             exclude,
         } => {
-            let mut config = load_config(&config_path, cli.hardhat)?;
+            let mut config = load()?;
             apply_overrides(&mut config, artifacts, out, target, no_wrappers, package)?;
-            apply_contracts(&mut config, &contracts);
+            apply_contracts(&mut config, &contracts)?;
             apply_exclude(&mut config, &exclude);
             run_diff(&config)?;
         }
@@ -216,16 +222,21 @@ fn run(cli: Cli) -> Result<()> {
             exclude,
             pretty,
         } => {
-            let mut config = load_config(&config_path, cli.hardhat)?;
+            let mut config = load()?;
             if let Some(a) = artifacts {
                 config.artifacts_dir = a;
             }
-            apply_contracts(&mut config, &contracts);
+            apply_contracts(&mut config, &contracts)?;
             apply_exclude(&mut config, &exclude);
             run_json(&config, pretty)?;
         }
         Commands::Init => {
-            run_init(&config_path)?;
+            if cli.hardhat {
+                anyhow::bail!(
+                    "init creates a Foundry TOML section. For Hardhat, configure the typegen plugin in your Hardhat config."
+                );
+            }
+            run_init(config_path)?;
         }
         Commands::ForgeInstall { shell } => {
             run_shell(&shell);
@@ -240,7 +251,7 @@ fn run(cli: Cli) -> Result<()> {
             artifacts,
             force,
         } => {
-            let mut config = load_config(&config_path, cli.hardhat)?;
+            let mut config = load()?;
             if let Some(a) = artifacts {
                 config.artifacts_dir = a;
             }
@@ -251,10 +262,7 @@ fn run(cli: Cli) -> Result<()> {
                 url.as_deref(),
                 api_key,
             )?;
-            run_fetch(source, &name, &config.artifacts_dir, force)?;
-            // Generate typed bindings for the fetched contract immediately.
-            config.contracts = vec![name];
-            run_generate(&config, false)?;
+            run_fetch(source, &name, &config, force)?;
         }
     }
 
@@ -293,7 +301,7 @@ impl<'a> FetchSource<'a> {
     }
 }
 
-fn run_fetch(source: FetchSource<'_>, name: &str, artifacts_dir: &Path, force: bool) -> Result<()> {
+fn validate_contract_name(name: &str) -> Result<()> {
     let mut chars = name.bytes();
     if !chars
         .next()
@@ -302,7 +310,15 @@ fn run_fetch(source: FetchSource<'_>, name: &str, artifacts_dir: &Path, force: b
     {
         anyhow::bail!("invalid contract name '{name}': expected a Solidity identifier");
     }
-    let dest = fetch::artifact_path(artifacts_dir, name);
+    Ok(())
+}
+
+fn run_fetch(source: FetchSource<'_>, name: &str, config: &Config, force: bool) -> Result<()> {
+    validate_contract_name(name)?;
+    let dest = fetch::artifact_path(&config.artifacts_dir, name);
+    let parent = dest.parent().context("artifact path has no parent")?;
+    output::reject_symlink(parent)?;
+    output::reject_symlink(&dest)?;
     if dest.exists() && !force {
         anyhow::bail!(
             "artifact already exists: {} — use --force to overwrite",
@@ -320,17 +336,30 @@ fn run_fetch(source: FetchSource<'_>, name: &str, artifacts_dir: &Path, force: b
     };
 
     let json = fetch::build_artifact_json(abi)?;
-    parse_artifact(name, &json).context("fetched ABI is invalid")?;
+    let ir = parse_artifact(name, &json).context("fetched ABI is invalid")?;
 
-    let dest_parent = dest
-        .parent()
-        .with_context(|| format!("artifact path has no parent: {}", dest.display()))?;
-    std::fs::create_dir_all(dest_parent)
-        .with_context(|| format!("cannot create directory for '{}'", dest.display()))?;
-    std::fs::write(&dest, &json).with_context(|| format!("cannot write '{}'", dest.display()))?;
-
+    // Rebuild shared indexes for the project, including this explicit import.
+    // Validate the combined selection before replacing even a forced artifact.
+    let mut selection = config.clone();
+    if !selection.contracts.is_empty() && !selection.contracts.iter().any(|n| n == name) {
+        selection.contracts.push(name.to_owned());
+    }
+    let mut artifacts = if config.artifacts_dir.try_exists()? {
+        discover_artifacts(&config.artifacts_dir, &selection.contracts)?
+    } else {
+        Vec::new()
+    };
+    artifacts.retain(|(other, path)| {
+        path != &dest && (other == name || !is_excluded(other, &config.exclude))
+    });
+    artifacts.push((name.to_owned(), dest.clone()));
+    artifacts.sort();
+    validate_selection(&artifacts)?;
+    let files = render_artifacts(config, &artifacts, Some(ir))?;
+    let changes = output::changes(&config.out_dir, &files, true)?;
+    output::write_file(&dest, &json, force)?;
     println!("abi-typegen: fetched {} → {}", name, dest.display());
-    Ok(())
+    write_generation(config, &files, changes, &[], artifacts.len())
 }
 
 fn multi_target_out_dir(base_out_dir: &Path, target: &Target) -> PathBuf {
@@ -398,34 +427,18 @@ const GENERATED_TARGET_DIRS: &[&str] = &[
     "elixir", "godot", "unreal", "shell", "c", "cpp", "yaml",
 ];
 
-/// Resolves the config file path. If `--config` is given, uses that.
-/// Otherwise auto-detects: `--hardhat` checks for `hardhat.config.ts`/`.js`,
-/// default checks for `foundry.toml`.
-fn resolve_config_path(explicit: &Option<PathBuf>, hardhat: bool) -> PathBuf {
-    if let Some(path) = explicit {
-        return path.clone();
-    }
-    if hardhat {
-        // Hardhat doesn't store abi-typegen config — return a dummy path
-        // so load_config falls through to defaults
-        PathBuf::from("hardhat.config.ts")
+/// Hardhat changes the artifact layout. Read TOML only when explicitly
+/// configured in that mode, and never interpret a JS or TS file as TOML.
+fn load_config(path: &Path, hardhat: bool, explicit: bool) -> Result<Config> {
+    let mut config = if explicit || (!hardhat && path.try_exists()?) {
+        Config::from_file(path)?
     } else {
-        PathBuf::from("foundry.toml")
-    }
-}
-
-fn load_config(path: &Path, hardhat: bool) -> Result<Config> {
+        Config::from_toml_str("").expect("empty config always parses")
+    };
     if hardhat {
-        // Hardhat default: artifacts/ instead of out/
-        let mut config = Config::from_toml_str("").expect("empty config always parses");
         config.artifacts_dir = PathBuf::from("artifacts/contracts");
-        return Ok(config);
     }
-    if path.exists() {
-        Ok(Config::from_file(path)?)
-    } else {
-        Ok(Config::from_toml_str("").expect("empty config always parses"))
-    }
+    Ok(config)
 }
 
 fn apply_overrides(
@@ -453,7 +466,9 @@ fn apply_overrides(
                     EXPECTED_TARGETS
                 )
             })?;
-            targets.push(parsed);
+            if !targets.contains(&parsed) {
+                targets.push(parsed);
+            }
         }
         config.targets = targets;
     }
@@ -481,18 +496,20 @@ fn apply_exclude(config: &mut Config, exclude: &Option<String>) {
 }
 
 /// Replaces configured contracts with the CLI-provided contract list.
-fn apply_contracts(config: &mut Config, contracts: &[String]) {
-    if contracts.is_empty() {
-        return;
+fn apply_contracts(config: &mut Config, contracts: &[String]) -> Result<()> {
+    if !contracts.is_empty() {
+        config.contracts = contracts
+            .iter()
+            .map(|name| {
+                let name = name.trim();
+                if name.is_empty() {
+                    anyhow::bail!("--contracts requires non-empty contract names");
+                }
+                Ok(name.to_owned())
+            })
+            .collect::<Result<_>>()?;
     }
-
-    config.contracts = contracts
-        .iter()
-        .filter_map(|name| {
-            let trimmed = name.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .collect();
+    Ok(())
 }
 
 /// Simple glob matching: `*` matches zero or more characters, `?` matches
@@ -590,6 +607,27 @@ fn filter_excluded_artifacts(
 fn selected_artifacts(config: &Config) -> Result<Vec<(String, PathBuf)>> {
     let artifacts = discover_artifacts(&config.artifacts_dir, &config.contracts)?;
     let artifacts = filter_excluded_artifacts(artifacts, &config.exclude);
+    validate_selection(&artifacts)?;
+    for contract in &config.contracts {
+        if !is_excluded(contract, &config.exclude)
+            && artifacts
+                .binary_search_by(|(name, _)| name.cmp(contract))
+                .is_err()
+        {
+            anyhow::bail!(
+                "contract '{contract}' was not found in '{}'",
+                config.artifacts_dir.display()
+            );
+        }
+    }
+    Ok(artifacts)
+}
+
+fn validate_selection(artifacts: &[(String, PathBuf)]) -> Result<()> {
+    for (name, path) in artifacts {
+        validate_contract_name(name)
+            .with_context(|| format!("invalid artifact name in '{}'", path.display()))?;
+    }
     for pair in artifacts.windows(2) {
         if pair[0].0 == pair[1].0 {
             anyhow::bail!(
@@ -600,49 +638,44 @@ fn selected_artifacts(config: &Config) -> Result<Vec<(String, PathBuf)>> {
             );
         }
     }
-    Ok(artifacts)
+    Ok(())
 }
 
 fn run_generate(config: &Config, clean: bool) -> Result<()> {
     if !config.artifacts_dir.exists() {
         anyhow::bail!(
-            "Foundry out directory '{}' does not exist. Run `forge build` first.",
+            "Artifact directory '{}' does not exist. Compile contracts first or pass --artifacts.",
             config.artifacts_dir.display()
         );
     }
 
     let artifacts = selected_artifacts(config)?;
     // Read and parse each artifact once, and render every target before writing.
-    let (contract_names, files) = render_artifacts(config, &artifacts)?;
-    let outputs = target_configs(config);
-    for (_, target_config) in &outputs {
-        std::fs::create_dir_all(&target_config.out_dir)
-            .with_context(|| format!("cannot create '{}'", target_config.out_dir.display()))?;
-    }
-    for (filename, content) in &files {
-        write_if_changed(&config.out_dir.join(filename), content)?;
-    }
+    let files = render_artifacts(config, &artifacts, None)?;
+    let changes = output::changes(&config.out_dir, &files, true)?;
+    let stale = if clean {
+        output::stale_files(&config.out_dir, &files)?
+    } else {
+        Vec::new()
+    };
+    write_generation(config, &files, changes, &stale, artifacts.len())
+}
 
-    if clean {
-        for (prefix, target_config) in &outputs {
-            let generated_files = files
-                .keys()
-                .filter_map(|filename| filename.strip_prefix(prefix).map(str::to_string))
-                .collect();
-            clean_stale_files(&target_config.out_dir, &generated_files)?;
-        }
-        if config.targets.len() > 1 {
-            let active = outputs
-                .iter()
-                .map(|(_, config)| target_dir_name(config.target()).to_string())
-                .collect();
-            clean_stale_target_dirs(&config.out_dir, &active)?;
-        }
+fn write_generation(
+    config: &Config,
+    files: &output::Files,
+    changes: Vec<(char, &str)>,
+    stale: &[String],
+    count: usize,
+) -> Result<()> {
+    for (status, name) in changes {
+        output::write_file(&config.out_dir.join(name), &files[name], status == 'M')?;
     }
+    output::clean(&config.out_dir, stale)?;
 
     println!(
         "abi-typegen: generated {} contract(s) → {}",
-        contract_names.len(),
+        count,
         config.out_dir.display()
     );
 
@@ -653,14 +686,19 @@ fn run_generate(config: &Config, clean: bool) -> Result<()> {
 fn render_artifacts(
     config: &Config,
     artifacts: &[(String, PathBuf)],
-) -> Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
-    let mut files = std::collections::BTreeMap::new();
+    mut fetched: Option<ContractIr>,
+) -> Result<output::Files> {
+    let mut files = output::Files::new();
     let mut owners = std::collections::HashMap::new();
     let mut namespace_owners = std::collections::HashMap::new();
     let mut contract_names = Vec::new();
     let outputs = target_configs(config);
     for (name, path) in artifacts {
-        let ir = read_artifact(name, path)?;
+        let ir = match fetched.take_if(|ir| ir.name == *name) {
+            Some(ir) => ir,
+            None => read_artifact(name, path)?,
+        };
+        let mut abi = None;
         for (prefix, target_config) in &outputs {
             if *target_config.target() == Target::Elixir && target_config.wrappers {
                 let collisions = abi_typegen_codegen::elixir::unsupported_sdk_collisions(&ir);
@@ -731,9 +769,18 @@ fn render_artifacts(
                     );
                 }
             }
-            for (filename, content) in generate_contract_files(&ir, target_config) {
+            let shared_abi = target_config.target().emits_typescript_abi().then(|| {
+                let content = abi.get_or_insert_with(|| Rc::new(abi_writer::render_abi_file(&ir)));
+                (format!("{name}.abi.ts"), Rc::clone(content))
+            });
+            let generated = generate_target_files(&ir, target_config);
+            for (filename, content) in generated
+                .into_iter()
+                .map(|(name, text)| (name, Rc::new(text)))
+                .chain(shared_abi)
+            {
                 let filename = format!("{prefix}{filename}");
-                if let Some(previous) = owners.insert(filename.clone(), name) {
+                if let Some(previous) = owners.insert(filename.to_ascii_lowercase(), name) {
                     anyhow::bail!(
                         "contracts '{}' and '{}' both generate '{}'",
                         previous,
@@ -753,7 +800,7 @@ fn render_artifacts(
         if target_config.target().emits_barrel() {
             files.insert(
                 format!("{prefix}index.ts"),
-                barrel::render_barrel(&contract_names, target_config),
+                barrel::render_barrel(&contract_names, target_config).into(),
             );
         }
         if matches!(
@@ -769,22 +816,25 @@ fn render_artifacts(
                     filename
                 );
             }
-            files.insert(filename, abi_typegen_codegen::c::RUNTIME_HEADER.to_string());
+            files.insert(
+                filename,
+                abi_typegen_codegen::c::RUNTIME_HEADER.to_string().into(),
+            );
         }
         if *target_config.target() == Target::Q && target_config.wrappers {
             files.insert(
                 format!("{prefix}abi_typegen_q.c"),
-                abi_typegen_codegen::q::RUNTIME_BRIDGE.to_string(),
+                abi_typegen_codegen::q::RUNTIME_BRIDGE.to_string().into(),
             );
         }
         if *target_config.target() == Target::Rust {
             files.insert(
                 format!("{prefix}mod.rs"),
-                abi_typegen_codegen::rust::render_mod_file(&contract_names),
+                abi_typegen_codegen::rust::render_mod_file(&contract_names).into(),
             );
         }
     }
-    Ok((contract_names, files))
+    Ok(files)
 }
 
 fn read_artifact(name: &str, path: &Path) -> Result<abi_typegen_core::types::ContractIr> {
@@ -792,88 +842,6 @@ fn read_artifact(name: &str, path: &Path) -> Result<abi_typegen_core::types::Con
         .with_context(|| format!("cannot read artifact '{}'", path.display()))?;
     parse_artifact(name, &json)
         .with_context(|| format!("cannot parse artifact '{}'", path.display()))
-}
-
-fn write_if_changed(path: &Path, content: &str) -> Result<()> {
-    match std::fs::read(path) {
-        Ok(existing) if existing == content.as_bytes() => return Ok(()),
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read '{}'", path.display()));
-        }
-    }
-    std::fs::write(path, content).with_context(|| format!("cannot write '{}'", path.display()))
-}
-
-/// Removes files from `out_dir` that look like generated files but were not
-/// produced during this run.
-fn clean_stale_files(out_dir: &Path, generated_files: &HashSet<String>) -> Result<()> {
-    let entries = match std::fs::read_dir(out_dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        if let Some(filename) = path.file_name().and_then(|f| f.to_str())
-            && is_generated_filename(filename)
-            && !generated_files.contains(filename)
-        {
-            std::fs::remove_file(&path)
-                .with_context(|| format!("cannot remove stale file '{}'", path.display()))?;
-            println!("abi-typegen: removed stale file '{}'", filename);
-        }
-    }
-    Ok(())
-}
-
-fn clean_stale_target_dirs(
-    base_out_dir: &Path,
-    active_target_dirs: &HashSet<String>,
-) -> Result<()> {
-    for dir_name in stale_target_dirs(base_out_dir, active_target_dirs)? {
-        let path = base_out_dir.join(&dir_name);
-        std::fs::remove_dir_all(&path).with_context(|| {
-            format!("cannot remove stale target directory '{}'", path.display())
-        })?;
-        println!("abi-typegen: removed stale target directory '{}'", dir_name);
-    }
-
-    Ok(())
-}
-
-fn stale_target_dirs(
-    base_out_dir: &Path,
-    active_target_dirs: &HashSet<String>,
-) -> Result<Vec<String>> {
-    let entries = match std::fs::read_dir(base_out_dir) {
-        Ok(entries) => entries,
-        Err(_) => return Ok(Vec::new()),
-    };
-
-    let mut stale_dirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let Some(dir_name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-
-        if GENERATED_TARGET_DIRS.contains(&dir_name) && !active_target_dirs.contains(dir_name) {
-            stale_dirs.push(dir_name.to_string());
-        }
-    }
-
-    stale_dirs.sort();
-    Ok(stale_dirs)
 }
 
 /// Compares generated content in memory against existing output.
@@ -896,7 +864,8 @@ fn run_check(config: &Config) -> Result<()> {
 fn discover_artifacts(artifacts_dir: &Path, filter: &[String]) -> Result<Vec<(String, PathBuf)>> {
     let mut results = Vec::new();
 
-    discover_artifacts_in_dir(artifacts_dir, filter, &mut results)?;
+    let filter = filter.iter().map(String::as_str).collect();
+    discover_artifacts_in_dir(artifacts_dir, &filter, &mut results)?;
 
     results.sort();
     Ok(results)
@@ -904,7 +873,7 @@ fn discover_artifacts(artifacts_dir: &Path, filter: &[String]) -> Result<Vec<(St
 
 fn discover_artifacts_in_dir(
     artifacts_dir: &Path,
-    filter: &[String],
+    filter: &HashSet<&str>,
     results: &mut Vec<(String, PathBuf)>,
 ) -> Result<()> {
     let entries = std::fs::read_dir(artifacts_dir)
@@ -913,10 +882,12 @@ fn discover_artifacts_in_dir(
     for entry in entries {
         let entry = entry
             .with_context(|| format!("error reading entry in '{}'", artifacts_dir.display()))?;
-        let path = entry.path();
-        if !path.is_dir() {
+        // A linked artifact root is valid, but descending through links
+        // inside it can loop back into a parent or another project.
+        if !entry.file_type()?.is_dir() {
             continue;
         }
+        let path = entry.path();
         let Some(dir_name) = path.file_name().and_then(|f| f.to_str()) else {
             continue;
         };
@@ -939,7 +910,7 @@ fn discover_artifacts_in_dir(
             if filename.ends_with(".dbg.json") || contract_name.is_empty() {
                 continue;
             }
-            if filter.is_empty() || filter.iter().any(|name| name == contract_name) {
+            if filter.is_empty() || filter.contains(contract_name) {
                 results.push((contract_name.to_string(), artifact_path));
             }
         }
@@ -960,10 +931,6 @@ fn run_watch(config: Config) -> Result<()> {
         config.artifacts_dir.display()
     );
 
-    if let Err(e) = run_generate(&config, false) {
-        eprintln!("abi-typegen: initial generate failed — {}", e);
-    }
-
     let (tx, rx) = channel();
     let mut watcher = RecommendedWatcher::new(
         move |event| {
@@ -973,6 +940,9 @@ fn run_watch(config: Config) -> Result<()> {
     )?;
     watcher.watch(config.artifacts_dir.as_ref(), RecursiveMode::Recursive)?;
 
+    if let Err(e) = run_generate(&config, false) {
+        eprintln!("abi-typegen: initial generate failed — {e:#}");
+    }
     watch_loop(&config, &rx);
     Ok(())
 }
@@ -980,27 +950,52 @@ fn run_watch(config: Config) -> Result<()> {
 /// Blocking event loop: waits for filesystem events and regenerates.
 /// Returns when the channel is disconnected (all senders dropped).
 fn watch_loop(config: &Config, rx: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>) {
+    debounce_changes(rx, || {
+        println!("abi-typegen: change detected — regenerating...");
+        if let Err(e) = run_generate(config, false) {
+            eprintln!("abi-typegen: generate error — {e:#}");
+        }
+    });
+}
+
+fn debounce_changes(
+    rx: &std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    mut generate: impl FnMut(),
+) {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
-
     const DEBOUNCE: Duration = Duration::from_millis(200);
-    let mut last_generate = Instant::now() - DEBOUNCE;
-
+    let mut deadline: Option<Instant> = None;
     loop {
-        match rx.recv() {
-            Ok(Ok(_event)) => {
-                // Debounce: drain pending events and wait for a quiet period
-                let now = Instant::now();
-                if now.duration_since(last_generate) < DEBOUNCE {
-                    while rx.recv_timeout(DEBOUNCE).is_ok() {}
+        let event = match deadline {
+            Some(until) if Instant::now() >= until => Err(RecvTimeoutError::Timeout),
+            Some(until) => rx.recv_timeout(until.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match event {
+            Ok(Ok(event)) => {
+                // Opening and reading the artifacts during generation can itself
+                // generate access events. A close after writing is a real change.
+                if let EventKind::Access(kind) = event.kind
+                    && kind != AccessKind::Close(AccessMode::Write)
+                    && !event.need_rescan()
+                {
+                    continue;
                 }
-                last_generate = Instant::now();
-                println!("abi-typegen: change detected — regenerating...");
-                if let Err(e) = run_generate(config, false) {
-                    eprintln!("abi-typegen: generate error — {}", e);
-                }
+                deadline = Some(Instant::now() + DEBOUNCE);
             }
-            Ok(Err(e)) => eprintln!("abi-typegen: watch error — {}", e),
-            Err(_) => break,
+            Ok(Err(error)) => eprintln!("abi-typegen: watch error — {error}"),
+            Err(RecvTimeoutError::Timeout) => {
+                generate();
+                deadline = None;
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if deadline.is_some() {
+                    generate();
+                }
+                break;
+            }
         }
     }
 }
@@ -1016,7 +1011,9 @@ contracts = []
 
     if config_path.exists() {
         let content = std::fs::read_to_string(config_path)?;
-        if content.contains("[abi-typegen]") {
+        let document: toml::Table = toml::from_str(&content)
+            .with_context(|| format!("cannot parse '{}'", config_path.display()))?;
+        if document.contains_key("abi-typegen") {
             println!(
                 "abi-typegen: [abi-typegen] section already exists in {}",
                 config_path.display()
@@ -1025,16 +1022,16 @@ contracts = []
         }
         let mut new_content = content;
         new_content.push_str(SCAFFOLD);
-        std::fs::write(config_path, new_content)?;
+        output::write_file(config_path, &new_content, true)?;
     } else {
-        std::fs::write(config_path, SCAFFOLD.trim_start())?;
+        output::write_file(config_path, SCAFFOLD.trim_start(), false)?;
     }
 
     println!(
         "abi-typegen: added [abi-typegen] config to {}",
         config_path.display()
     );
-    println!("  → Run `abi-typegen forge-install | source /dev/stdin` to enable `forge typegen`");
+    println!("  → Run `abi-typegen forge-install` for shell integration instructions.");
     Ok(())
 }
 
@@ -1094,57 +1091,17 @@ fn run_diff(config: &Config) -> Result<()> {
 }
 
 fn collect_diff_entries(config: &Config, artifacts: &[(String, PathBuf)]) -> Result<Vec<String>> {
-    let mut diffs = Vec::new();
-    let (_, expected_files) = render_artifacts(config, artifacts)?;
-    for (filename, content) in &expected_files {
-        let dest = config.out_dir.join(filename);
-        match std::fs::read_to_string(&dest) {
-            Ok(existing) if existing == *content => {}
-            Ok(_) => diffs.push(format!("M {}", filename)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                diffs.push(format!("A {}", filename))
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("cannot read '{}'", dest.display()));
-            }
-        }
-    }
-
-    let outputs = target_configs(config);
-    for (prefix, target_config) in &outputs {
-        let entries = match std::fs::read_dir(&target_config.out_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("cannot read '{}'", target_config.out_dir.display()));
-            }
-        };
-        for entry in entries {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            if let Some(filename) = entry.file_name().to_str() {
-                let relative = format!("{prefix}{filename}");
-                if is_generated_filename(filename) && !expected_files.contains_key(&relative) {
-                    diffs.push(format!("D {relative}"));
-                }
-            }
-        }
-    }
-    if config.targets.len() > 1 {
-        let active = outputs
-            .iter()
-            .map(|(_, config)| target_dir_name(config.target()).to_string())
-            .collect();
-        for directory in stale_target_dirs(&config.out_dir, &active)? {
-            diffs.push(format!("D {directory}"));
-        }
-    }
-
+    let files = render_artifacts(config, artifacts, None)?;
+    let mut diffs: Vec<_> = output::changes(&config.out_dir, &files, false)?
+        .into_iter()
+        .map(|(status, name)| format!("{status} {name}"))
+        .collect();
+    diffs.extend(
+        output::stale_files(&config.out_dir, &files)?
+            .into_iter()
+            .map(|name| format!("D {name}")),
+    );
     diffs.sort();
-    diffs.dedup();
     Ok(diffs)
 }
 
@@ -1167,16 +1124,18 @@ fn run_json(config: &Config, pretty: bool) -> Result<()> {
 
 fn collect_json_summaries(config: &Config) -> Result<Vec<serde_json::Value>> {
     let artifacts = selected_artifacts(config)?;
-    let mut ir_list = Vec::new();
+    let mut ir_list = Vec::with_capacity(artifacts.len());
 
     for (name, path) in &artifacts {
         let ir = read_artifact(name, path)?;
-        ir_list.push(serde_json::json!({
-            "name": ir.name, "abi": ir.raw_abi,
+        let mut summary = serde_json::json!({
+            "name": ir.name,
             "functions": ir.functions.len(), "events": ir.events.len(),
             "errors": ir.errors.len(), "has_constructor": ir.constructor.is_some(),
             "has_fallback": ir.has_fallback, "has_receive": ir.has_receive,
-        }));
+        });
+        summary["abi"] = ir.raw_abi;
+        ir_list.push(summary);
     }
 
     Ok(ir_list)

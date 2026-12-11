@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep handwritten files during cleanup, track stale bindings across output
+  layouts, and preserve shared exports across consecutive ABI imports.
+- Reject missing explicit configuration files and misspelled contract selections,
+  honor TOML settings with Hardhat, and keep Foundry scaffolding out of Hardhat
+  configuration. Hide explorer credentials in help and request failures.
+- Read legacy mutability flags and compiler NatSpec error arrays, reject malformed
+  ABI items and excessive type nesting, and handle integer aliases in native codecs.
+- Bind Wagmi overloads to the correct selector and cache key. Preserve ethers
+  method aliases across reconnects, use signature keys for overloaded event
+  filters, and support partially named tuple inputs.
+
+### Performance
+
+- Share TypeScript ABI modules across targets, bound fixed-array expansion,
+  and coalesce file watcher bursts. Reuse the most recent parsed native ABI
+  for repeated calls and log decoding.
+
 ### Security
 
 - Resolve Elixir E2E advisories by upgrading `mint` to `1.11.0`

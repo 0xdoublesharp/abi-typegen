@@ -8,7 +8,9 @@ for build and watch workflows.
 
 The CLI reads `foundry.toml` in the working directory. Use
 `--config path/to/foundry.toml` to select another TOML file. Paths in the file remain
-relative to the working directory. A missing file uses defaults.
+relative to the working directory. Without `--config`, a missing `foundry.toml`
+uses defaults. An explicitly selected file must exist unless you are running
+`init`.
 
 ```toml
 [profile.default]
@@ -52,7 +54,8 @@ target = "viem,python"
 target = ["viem", "python"]
 ```
 
-A single target writes directly under `out`. Multiple targets write under named
+A single distinct target writes directly under `out`. Aliases and repeated names
+count once. Multiple targets write under named
 subdirectories such as `src/generated/viem/` and `src/generated/python/`.
 Use explicit target lists; `all` and `all-ts` are not supported.
 
@@ -115,8 +118,16 @@ abi-typegen diff
 ```
 
 `--check` does not write or clean output, even if `--clean` is also passed.
-`diff` reports changes without writing. Keep generated output in a dedicated
-directory when using cleanup.
+`diff` reports changes without writing. Both checks and cleanup recognize stale
+bindings by filename and generated header in the output directory and its
+target subdirectories. Switching between single and multiple targets also
+checks the old layout. Cleanup leaves unrelated files and nonempty directories
+in place. Use a dedicated output directory because generation replaces files
+at the exact paths it produces.
+
+An allowlist entry that matches no artifact fails generation and checks unless
+excluded. Artifact filenames must use Solidity contract identifiers. Discovery
+accepts a symlink for the artifact root and skips links inside it.
 
 ## Hardhat plugin
 
@@ -154,8 +165,9 @@ import "@0xdoublesharp/hardhat-abi-typegen/hardhat2";
 The plugin invokes generation after compilation from the Hardhat project root
 and passes its configuration to the CLI. A direct `abi-typegen --hardhat`
 invocation does **not** execute or read `hardhat.config.ts`; it selects
-`artifacts/contracts` as the default artifact path. Supply target and output
-flags explicitly when calling the CLI directly:
+`artifacts/contracts` as the default artifact path. Combine `--hardhat` with
+`--config` to read target and output settings from a separate TOML file, or pass
+the flags directly. The `init` command is for Foundry projects only.
 
 ```sh
 abi-typegen generate --hardhat --target viem --out src/generated
@@ -164,7 +176,10 @@ abi-typegen generate --hardhat --target viem --out src/generated
 ## Importing an ABI
 
 `fetch` accepts an explorer address or a local JSON file. It saves a validated
-artifact and then generates bindings using the configured targets and output.
+artifact and generates bindings for the imported contract and the other selected
+artifacts. This keeps shared exports such as `index.ts` and `mod.rs` current
+across successive imports. The explicit import is included for that run. Update
+any allowlist or exclusions to include it in future runs.
 
 ```sh
 abi-typegen fetch --name Token --network mainnet 0x0000000000000000000000000000000000000001

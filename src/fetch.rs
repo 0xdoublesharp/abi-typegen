@@ -264,9 +264,7 @@ pub fn network_to_api_url(network: &str) -> Option<&'static str> {
 /// `explicit_url` (from `--url`) takes priority. If not set, `network` is
 /// looked up in the known-networks table. Returns an error with a helpful
 /// message if neither resolves.
-pub fn resolve_api_url<'a>(network: &str, explicit_url: Option<&'a str>) -> Result<&'a str>
-where
-{
+pub fn resolve_api_url<'a>(network: &str, explicit_url: Option<&'a str>) -> Result<&'a str> {
     if let Some(url) = explicit_url {
         return Ok(url);
     }
@@ -296,6 +294,7 @@ struct ExplorerResponse {
 /// (e.g. `"https://api.etherscan.io/api"`).
 pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<serde_json::Value> {
     let mut request = ureq::get(api_url)
+        .timeout(std::time::Duration::from_secs(30))
         .query("module", "contract")
         .query("action", "getabi")
         .query("address", address);
@@ -305,7 +304,13 @@ pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<
 
     let body: String = request
         .call()
-        .context("HTTP request to block explorer failed")?
+        // ureq errors contain the request URL, including the API key.
+        .map_err(|error| match error {
+            ureq::Error::Status(code, _) => anyhow::anyhow!("block explorer returned HTTP {code}"),
+            ureq::Error::Transport(error) => {
+                anyhow::anyhow!("block explorer request failed: {}", error.kind())
+            }
+        })?
         .into_string()
         .context("failed to read block explorer response body")?;
 
@@ -315,17 +320,16 @@ pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<
     if resp.status != "1" {
         let msg = resp.result.as_str();
         if msg.contains("not verified") || msg.contains("not found") || msg.contains("No Source") {
-            bail!(
-                "contract {} is not verified on this explorer ({})",
-                address,
-                api_url
-            );
+            bail!("contract {address} is not verified on this explorer");
         }
         if msg.contains("Invalid API Key") || msg.contains("API Key") {
             bail!("invalid or missing API key — provide --api-key or set ETHERSCAN_API_KEY");
         }
         if msg.contains("rate limit") || msg.contains("rate_limit") || msg.contains("Max rate") {
             bail!("rate limit reached — add an API key or wait before retrying");
+        }
+        if api_key.is_some() || api_url.contains('?') {
+            bail!("block explorer returned an error for contract {address}");
         }
         bail!("block explorer returned error: {}", msg);
     }
@@ -350,15 +354,15 @@ pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<
 pub fn load_abi_from_file(path: &std::path::Path) -> Result<serde_json::Value> {
     let contents = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read ABI file '{}'", path.display()))?;
-    let value: serde_json::Value = serde_json::from_str(&contents)
+    let mut value: serde_json::Value = serde_json::from_str(&contents)
         .with_context(|| format!("'{}' is not valid JSON", path.display()))?;
     if value.is_array() {
         return Ok(value);
     }
-    if let Some(abi) = value.get("abi")
+    if let Some(abi) = value.get_mut("abi")
         && abi.is_array()
     {
-        return Ok(abi.clone());
+        return Ok(abi.take());
     }
     bail!(
         "'{}' is not a JSON ABI array or a Foundry/Hardhat artifact with an \"abi\" field",
@@ -369,7 +373,8 @@ pub fn load_abi_from_file(path: &std::path::Path) -> Result<serde_json::Value> {
 /// Wraps a parsed ABI array in the minimal Foundry artifact envelope
 /// (`{"abi": [...]}`) and returns it as pretty-printed JSON.
 pub fn build_artifact_json(abi: serde_json::Value) -> Result<String> {
-    let artifact = serde_json::json!({ "abi": abi });
+    let mut artifact = serde_json::json!({});
+    artifact["abi"] = abi;
     serde_json::to_string_pretty(&artifact).context("failed to serialise artifact JSON")
 }
 
@@ -392,6 +397,13 @@ mod tests {
     fn serve_once(
         body: &'static str,
     ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+        serve_response("200 OK", body)
+    }
+
+    fn serve_response(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/api", listener.local_addr().unwrap());
         let (tx, rx) = mpsc::channel();
@@ -402,7 +414,7 @@ mod tests {
             let request = String::from_utf8_lossy(&buffer[..bytes]).to_string();
             tx.send(request).unwrap();
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -410,6 +422,35 @@ mod tests {
         });
 
         (url, rx, handle)
+    }
+
+    #[test]
+    fn request_failures_never_include_the_api_key_or_full_endpoint() {
+        for (status, body) in [
+            ("403 Forbidden", ""),
+            (
+                "200 OK",
+                r#"{"status":"0","result":"unknown request with key hidden-token"}"#,
+            ),
+            ("200 OK", r#"{"status":"0","result":"not verified"}"#),
+        ] {
+            let (url, _rx, handle) = serve_response(status, body);
+            let error = fetch_abi(
+                &format!("{url}?secret=private-query"),
+                "0x1",
+                Some("hidden-token"),
+            )
+            .unwrap_err();
+            handle.join().unwrap();
+            let message = format!("{error:#}");
+            assert!(
+                !message.contains("hidden-token") && !message.contains("private-query"),
+                "{message}"
+            );
+            if status.starts_with("403") {
+                assert!(message.contains("403"));
+            }
+        }
     }
 
     #[test]

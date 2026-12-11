@@ -14,8 +14,13 @@ fn fetch_force_rejects_invalid_mutability_before_replacing_an_artifact() {
         ("receive", "nonpayable"),
     ] {
         std::fs::write(&input, serde_json::json!([{"type":kind,"name":"read","inputs":[],"outputs":[],"stateMutability":state}]).to_string()).expect("ABI");
-        let error = run_fetch(FetchSource::File(&input), "Token", &output, true)
-            .expect_err("invalid mutability");
+        let error = run_fetch(
+            FetchSource::File(&input),
+            "Token",
+            &generated_config(output.clone(), output.join("gen"), Target::Viem),
+            true,
+        )
+        .expect_err("invalid mutability");
         assert!(format!("{error:#}").contains("mutability"), "{error:#}");
         assert_eq!(
             std::fs::read_to_string(&destination).expect("preserved artifact"),
@@ -131,7 +136,12 @@ fn fetch_rejects_names_that_cannot_be_safe_contract_paths_before_writing() {
         std::fs::create_dir(&output).expect("out");
         let sentinel = output.join("keep.txt");
         std::fs::write(&sentinel, "preserve me").expect("sentinel");
-        let result = run_fetch(FetchSource::File(&input), name, &output, true);
+        let result = run_fetch(
+            FetchSource::File(&input),
+            name,
+            &generated_config(output.clone(), output.join("gen"), Target::Viem),
+            true,
+        );
         assert!(result.is_err(), "accepted invalid name {name:?}");
         assert!(
             result
@@ -159,7 +169,13 @@ fn fetch_force_replaces_only_the_selected_valid_artifact() {
         std::fs::write(&destination, "old").expect("old artifact");
         let keep = output.join("unrelated.json");
         std::fs::write(&keep, "keep").expect("other artifact");
-        run_fetch(FetchSource::File(&input), name, &output, true).expect("forced fetch");
+        run_fetch(
+            FetchSource::File(&input),
+            name,
+            &generated_config(output.clone(), output.join("gen"), Target::Viem),
+            true,
+        )
+        .expect("forced fetch");
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(destination).expect("artifact")).expect("JSON");
         assert_eq!(value, serde_json::json!({"abi":[]}));
@@ -226,8 +242,11 @@ fn clean_keeps_unrelated_directories_and_only_removes_stale_generated_files() {
     std::fs::create_dir(output.join("Old.abi.ts")).expect("directory");
     std::fs::write(output.join("README.md"), "keep").expect("README");
     std::fs::write(output.join("Current.abi.ts"), "current").expect("current");
-    std::fs::write(output.join("Stale.abi.ts"), "stale").expect("stale");
-    clean_stale_files(output, &HashSet::from(["Current.abi.ts".into()])).expect("clean");
+    std::fs::write(output.join("Stale.abi.ts"), GENERATED_HEADER).expect("stale");
+    let files = output::Files::from([("Current.abi.ts".into(), Rc::new("current".into()))]);
+    let stale = output::stale_files(output, &files).expect("stale");
+    assert_eq!(stale, ["Stale.abi.ts"]);
+    output::clean(output, &stale).expect("clean");
     assert!(output.join("Old.abi.ts").is_dir());
     assert_eq!(
         std::fs::read_to_string(output.join("README.md")).expect("README"),
@@ -247,12 +266,16 @@ fn stale_target_selection_keeps_active_and_unknown_directories() {
         std::fs::create_dir(root.path().join(name)).expect("directory");
     }
     std::fs::write(root.path().join("ocaml"), "ordinary file").expect("file");
-    let active = HashSet::from(["viem".into()]);
-    assert_eq!(
-        stale_target_dirs(root.path(), &active).expect("stale"),
-        vec!["q"]
-    );
-    clean_stale_target_dirs(root.path(), &active).expect("clean");
+    for name in ["viem/Current.abi.ts", "q/Old.q", "my-project/Old.abi.ts"] {
+        std::fs::write(root.path().join(name), GENERATED_HEADER).expect("binding");
+    }
+    let files = output::Files::from([(
+        "viem/Current.abi.ts".into(),
+        Rc::new(GENERATED_HEADER.into()),
+    )]);
+    let stale = output::stale_files(root.path(), &files).expect("stale");
+    assert_eq!(stale, ["q/Old.q"]);
+    output::clean(root.path(), &stale).expect("clean");
     assert!(root.path().join("viem").is_dir());
     assert!(root.path().join("my-project").is_dir());
     assert_eq!(
@@ -266,13 +289,8 @@ fn stale_target_selection_keeps_active_and_unknown_directories() {
 fn hardhat_config_uses_its_artifact_default_and_honors_cli_overrides() {
     let root = tempfile::tempdir().expect("tempdir");
     let path = root.path().join("hardhat.abi-typegen.toml");
-    assert_eq!(
-        resolve_config_path(&None, true),
-        PathBuf::from("hardhat.config.ts")
-    );
-    assert_eq!(resolve_config_path(&Some(path.clone()), true), path);
     std::fs::write(&path, "export default {};").expect("JavaScript config");
-    let mut config = load_config(&path, true).expect("default");
+    let mut config = load_config(&path, true, false).expect("default");
     assert_eq!(config.artifacts_dir, PathBuf::from("artifacts/contracts"));
     apply_overrides(
         &mut config,
@@ -397,7 +415,7 @@ fn unreal_clean_and_check_track_generated_cpp_files() {
     run_generate(&config, false).expect("generate unreal");
     assert!(output.join("TokenUnreal.cpp").is_file());
     let stale_cpp = output.join("StaleUnreal.cpp");
-    std::fs::write(&stale_cpp, "// stale").expect("stale cpp");
+    std::fs::write(&stale_cpp, "// Generated by abi-typegen. Do not edit.\n").expect("stale cpp");
     assert!(
         run_check(&config).is_err(),
         "check should flag unexpected .cpp file"
@@ -429,11 +447,6 @@ fn non_utf8_paths_are_ignored_and_preserved_during_discovery_clean_and_diff() {
     std::fs::create_dir(output.join("notes")).expect("ordinary directory");
     let invalid_target = output.join(std::ffi::OsString::from_vec(vec![0xfe]));
     std::fs::create_dir(&invalid_target).expect("non UTF8 target");
-    assert!(
-        stale_target_dirs(&output, &HashSet::new())
-            .expect("target dirs")
-            .is_empty()
-    );
     let artifacts = selected_artifacts(&config).expect("selection");
     assert!(
         collect_diff_entries(&config, &artifacts)
@@ -447,4 +460,295 @@ fn non_utf8_paths_are_ignored_and_preserved_during_discovery_clean_and_diff() {
         "preserve"
     );
     assert!(invalid_target.is_dir());
+}
+
+#[test]
+fn clean_and_diff_switch_layouts_without_touching_handwritten_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    run_generate(&config, false).unwrap();
+    let root = &config.out_dir;
+    std::fs::create_dir_all(root.join("go/subdir")).unwrap();
+    for name in [
+        "helpers.py",
+        "custom.abi.ts",
+        "go/app.go",
+        "go/subdir/data.yaml",
+    ] {
+        std::fs::write(root.join(name), "handwritten").unwrap();
+    }
+    config.targets = EXPECTED_TARGETS
+        .split('|')
+        .map(|name| parse_target(name).unwrap())
+        .collect();
+    assert!(run_check(&config).is_err());
+    run_generate(&config, true).unwrap();
+    assert!(!root.join("index.ts").exists());
+    run_check(&config).unwrap();
+
+    config.targets = vec![Target::Python];
+    assert!(run_check(&config).is_err());
+    run_generate(&config, true).unwrap();
+    run_check(&config).unwrap();
+    for name in [
+        "helpers.py",
+        "custom.abi.ts",
+        "go/app.go",
+        "go/subdir/data.yaml",
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(root.join(name)).unwrap(),
+            "handwritten"
+        );
+    }
+    assert!(root.join("Token.py").is_file());
+    assert!(!root.join("go/Token.go").exists());
+    for target in EXPECTED_TARGETS.split('|').filter(|name| *name != "go") {
+        assert!(!root.join(target).exists(), "left behind {target}");
+    }
+}
+
+#[test]
+fn multi_target_abi_is_rendered_once_per_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    config.targets = vec![Target::Viem, Target::Zod, Target::Wagmi];
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    let files = render_artifacts(&config, &selected_artifacts(&config).unwrap(), None).unwrap();
+    for target in ["zod", "wagmi"] {
+        assert!(Rc::ptr_eq(
+            &files["viem/Token.abi.ts"],
+            &files[&format!("{target}/Token.abi.ts")]
+        ));
+    }
+}
+
+#[test]
+fn an_invalid_later_destination_does_not_partially_update_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    std::fs::create_dir_all(config.out_dir.join("index.ts")).unwrap();
+    let file = config.out_dir.join("Token.abi.ts");
+    std::fs::write(&file, [0xff]).unwrap();
+    assert!(run_generate(&config, false).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), [0xff]);
+    std::fs::remove_dir(config.out_dir.join("index.ts")).unwrap();
+    let diffs = collect_diff_entries(&config, &selected_artifacts(&config).unwrap()).unwrap();
+    assert!(diffs.contains(&"M Token.abi.ts".to_string()));
+    run_generate(&config, false).unwrap();
+    run_check(&config).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_outputs_cannot_follow_links_into_other_projects() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    std::fs::create_dir_all(&config.out_dir).unwrap();
+    let external = dir.path().join("external");
+    std::fs::create_dir(&external).unwrap();
+    let sentinel = external.join("Token.abi.ts");
+    std::fs::write(&sentinel, GENERATED_HEADER).unwrap();
+    symlink(&external, config.out_dir.join("viem")).unwrap();
+    symlink(&sentinel, config.out_dir.join("Token.abi.ts")).unwrap();
+    assert!(run_generate(&config, true).is_err());
+    config.targets.push(Target::Yaml);
+    assert!(run_generate(&config, true).is_err());
+    config.targets = vec![Target::Yaml];
+    run_generate(&config, true).unwrap();
+    run_check(&config).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        GENERATED_HEADER
+    );
+    assert!(config.out_dir.join("Token.abi.ts").is_symlink());
+}
+
+#[test]
+fn watch_coalesces_the_first_burst_and_ignores_its_own_reads() {
+    use notify::event::{AccessKind, AccessMode, Event, EventKind};
+    for (changes, expected) in [(0, 0), (4, 1)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..changes {
+            tx.send(Ok(Event::new(EventKind::Access(AccessKind::Close(
+                AccessMode::Write,
+            )))))
+            .unwrap();
+        }
+        for kind in [
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Read,
+            AccessKind::Close(AccessMode::Read),
+        ] {
+            tx.send(Ok(Event::new(EventKind::Access(kind)))).unwrap();
+        }
+        drop(tx);
+        let mut runs = 0;
+        debounce_changes(&rx, || runs += 1);
+        assert_eq!(runs, expected);
+    }
+}
+
+#[test]
+fn init_respects_toml_structure_and_never_appends_toml_to_hardhat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("foundry.toml");
+    for original in [
+        "# [abi-typegen]\n",
+        "[ 'abi-typegen' ]\ntarget = 'go'\n",
+        "abi-typegen.target = 'go'",
+    ] {
+        std::fs::write(&path, original).unwrap();
+        run_init(&path).unwrap();
+        let parsed = Config::from_file(&path).unwrap();
+        if original.starts_with('#') {
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("\n[abi-typegen]\n")
+            );
+        } else {
+            assert_eq!(parsed.target(), &Target::Go);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+    let config = load_config(&path, true, true).unwrap();
+    assert_eq!(config.artifacts_dir, Path::new("artifacts/contracts"));
+    assert_eq!(config.target(), &Target::Go);
+    std::fs::write(&path, "invalid [").unwrap();
+    assert!(run_init(&path).is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid [");
+    let path = dir.path().join("hardhat.config.ts");
+    std::fs::write(&path, "export default {};").unwrap();
+    assert!(
+        run(Cli {
+            command: Commands::Init,
+            config: Some(path.clone()),
+            hardhat: true
+        })
+        .is_err()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "export default {};"
+    );
+    assert!(Cli::try_parse_from(["abi-typegen", "forge-install", "--shell", "shark"]).is_err());
+}
+
+#[test]
+fn missing_or_empty_contract_names_cannot_replace_a_valid_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    run_generate(&config, true).unwrap();
+    assert!(apply_contracts(&mut config, &[" ".into()]).is_err());
+    config.contracts = vec!["Token".into(), "UnknownToken".into()];
+    assert!(
+        run_generate(&config, true)
+            .unwrap_err()
+            .to_string()
+            .contains("UnknownToken")
+    );
+    assert!(run_check(&config).is_err());
+    assert!(config.out_dir.join("Token.abi.ts").is_file());
+    config.contracts.clear();
+    write_target_matrix_artifact(&config.artifacts_dir, "Bad-Name");
+    assert!(run_generate(&config, true).is_err());
+    assert!(!config.out_dir.join("Bad-Name.abi.ts").exists());
+}
+
+#[test]
+fn fetching_two_contracts_preserves_shared_indexes_and_checks_collisions_before_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    config.targets.push(Target::Rust);
+    let input = dir.path().join("abi.json");
+    std::fs::write(&input, "[]").unwrap();
+    for name in ["Token", "IToken"] {
+        run_fetch(FetchSource::File(&input), name, &config, false).unwrap();
+    }
+    run_check(&config).unwrap();
+    for file in ["viem/index.ts", "rust/mod.rs"] {
+        assert_file_contains(&config.out_dir.join(file), "Token");
+        assert_file_contains(&config.out_dir.join(file), "IToken");
+    }
+    config.targets.push(Target::Solidity);
+    let token = fetch::artifact_path(&config.artifacts_dir, "Token");
+    let original = std::fs::read(&token).unwrap();
+    std::fs::write(&input, TARGET_MATRIX_ARTIFACT_JSON).unwrap();
+    assert!(run_fetch(FetchSource::File(&input), "Token", &config, true).is_err());
+    assert_eq!(std::fs::read(token).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_skips_nested_symlinks_and_fetch_refuses_linked_destinations() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let config = generated_config(dir.path().join("out"), dir.path().join("gen"), Target::Viem);
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    symlink(&config.artifacts_dir, config.artifacts_dir.join("loop")).unwrap();
+    let other = dir.path().join("external");
+    std::fs::create_dir(&other).unwrap();
+    symlink(&other, config.artifacts_dir.join("Other.sol")).unwrap();
+    assert_eq!(selected_artifacts(&config).unwrap().len(), 1);
+    let input = dir.path().join("abi.json");
+    std::fs::write(&input, "[]").unwrap();
+    assert!(run_fetch(FetchSource::File(&input), "Other", &config, true).is_err());
+    assert!(!other.join("Other.json").exists());
+}
+
+#[test]
+fn clean_handles_case_only_contract_renames_and_rejects_ambiguous_output() {
+    let root = tempfile::tempdir().unwrap();
+    let config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    write_target_matrix_artifact(&config.artifacts_dir, "Book");
+    run_generate(&config, true).unwrap();
+    std::fs::remove_file(config.artifacts_dir.join("Book.sol/Book.json")).unwrap();
+    write_target_matrix_artifact(&config.artifacts_dir, "BOOK");
+    run_generate(&config, true).unwrap();
+    assert_file_contains(&config.out_dir.join("BOOK.abi.ts"), "export const BOOKAbi");
+    run_check(&config).unwrap();
+    write_target_matrix_artifact(&config.artifacts_dir.join("duplicate"), "Book");
+    assert!(run_generate(&config, true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn regeneration_preserves_permissions_and_never_truncates_other_hard_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    write_target_matrix_artifact(&config.artifacts_dir, "Book");
+    std::fs::create_dir(&config.out_dir).unwrap();
+    let file = config.out_dir.join("Book.abi.ts");
+    let link = root.path().join("original");
+    let barrel = config.out_dir.join("index.ts");
+    std::fs::write(&file, "original").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&file, &link).unwrap();
+    std::fs::write(&barrel, "locked").unwrap();
+    std::fs::set_permissions(&barrel, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(run_generate(&config, true).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    std::fs::remove_file(&barrel).unwrap();
+    run_generate(&config, true).unwrap();
+    run_check(&config).unwrap();
+    assert_eq!(std::fs::read_to_string(&link).unwrap(), "original");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

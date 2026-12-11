@@ -176,6 +176,9 @@ pub fn validate_package(package: &str, targets: &[Target]) -> Result<(), ConfigE
                 if package.chars().any(|c| c.is_ascii_uppercase()) {
                     return Err(invalid("go", "Go package names are lowercase"));
                 }
+                if package == "_" {
+                    return Err(invalid("go", "a package cannot be the blank identifier"));
+                }
                 if GO_KEYWORDS.contains(&package) {
                     return Err(invalid("go", "package name is a Go keyword"));
                 }
@@ -496,7 +499,9 @@ fn deserialize_targets<'de, D: serde::Deserializer<'de>>(
                         s, EXPECTED_TARGETS
                     ))
                 })?;
-                targets.push(t);
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
             }
             if targets.is_empty() {
                 return Err(de::Error::custom("target array must not be empty"));
@@ -515,7 +520,9 @@ fn parse_targets_from_str(s: &str) -> Result<Vec<Target>, String> {
     for part in parts {
         let t = parse_target(part)
             .ok_or_else(|| format!("unknown target '{}', expected {}", part, EXPECTED_TARGETS))?;
-        targets.push(t);
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
     }
     Ok(targets)
 }
@@ -638,6 +645,16 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_aliases_share_one_output_and_go_requires_a_package_name() {
+        for targets in [r#""ethers,ethers6""#, r#"["ethers6", "ethers"]"#] {
+            let config =
+                Config::from_toml_str(&format!("[abi-typegen]\ntarget = {targets}")).unwrap();
+            assert_eq!(config.targets, [Target::Ethers]);
+        }
+        assert!(validate_package("_", &[Target::Go]).is_err());
+    }
 
     #[test]
     fn defaults_when_no_section() {

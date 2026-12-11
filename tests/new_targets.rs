@@ -93,7 +93,18 @@ fn new_targets_generate_together_and_check_without_writing() {
         ("ocaml", "Stale.ml"),
         ("q", "Stale.q"),
     ] {
-        std::fs::write(output.join(target).join(filename), "stale").unwrap();
+        let directory = output.join(target);
+        let original = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension() == std::path::Path::new(filename).extension())
+            .expect("generated binding");
+        std::fs::copy(original, directory.join(filename)).unwrap();
+        std::fs::write(
+            directory.join(filename.replace("Stale", "Handwritten")),
+            "keep",
+        )
+        .unwrap();
     }
     assert!(
         !invoke(&["--check"]).status.success(),
@@ -113,6 +124,15 @@ fn new_targets_generate_together_and_check_without_writing() {
         assert!(
             !output.join(target).join(filename).exists(),
             "stale {filename} remained"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                output
+                    .join(target)
+                    .join(filename.replace("Stale", "Handwritten"))
+            )
+            .unwrap(),
+            "keep"
         );
     }
     for target in ["ocaml", "q"] {

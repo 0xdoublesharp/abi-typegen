@@ -44,9 +44,7 @@ use std::collections::HashMap;
 ///
 /// Returns a map of filename (e.g. `"ERC20.abi.ts"` or `"IERC20.sol"`) to file content.
 pub fn generate_contract_files(ir: &ContractIr, config: &Config) -> HashMap<String, String> {
-    let mut files = HashMap::new();
-
-    // TypeScript targets emit an as-const ABI file
+    let mut files = generate_target_files(ir, config);
     if config.target().emits_typescript_abi() {
         files.insert(
             format!("{}.abi.ts", ir.name),
@@ -54,6 +52,16 @@ pub fn generate_contract_files(ir: &ContractIr, config: &Config) -> HashMap<Stri
         );
     }
 
+    files
+}
+
+/// Generate target-specific files without the common TypeScript ABI module.
+///
+/// Multi-target callers can render [`abi_writer::render_abi_file`] once and
+/// share it across all targets for which [`Target::emits_typescript_abi`] is true.
+/// For standalone generation use [`generate_contract_files`].
+pub fn generate_target_files(ir: &ContractIr, config: &Config) -> HashMap<String, String> {
+    let mut files = HashMap::new();
     match *config.target() {
         Target::Viem => {
             if config.wrappers {
