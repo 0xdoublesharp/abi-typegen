@@ -328,7 +328,7 @@ pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<
         if msg.contains("rate limit") || msg.contains("rate_limit") || msg.contains("Max rate") {
             bail!("rate limit reached — add an API key or wait before retrying");
         }
-        if api_key.is_some() || api_url.contains('?') {
+        if !safe_explorer_message(msg, api_url, api_key) {
             bail!("block explorer returned an error for contract {address}");
         }
         bail!("block explorer returned error: {}", msg);
@@ -341,6 +341,28 @@ pub fn fetch_abi(api_url: &str, address: &str, api_key: Option<&str>) -> Result<
         bail!("block explorer returned a non-array ABI in `result` field");
     }
     Ok(abi)
+}
+
+// Explorers sometimes echo the request or a query parameter. Keep useful
+// diagnostics (including on V2 URLs with ?chainid=...) without printing secrets.
+fn safe_explorer_message(msg: &str, api_url: &str, api_key: Option<&str>) -> bool {
+    if msg.is_empty() || msg.len() > 512 || msg.chars().any(char::is_control) || msg.contains("://")
+    {
+        return false;
+    }
+    let Ok(endpoint) = ureq::get(api_url).request_url() else {
+        return false;
+    };
+    let url = endpoint.as_url();
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let reflected =
+        |value: &str| !value.is_empty() && (msg.contains(value) || msg.contains(['%', '+']));
+    !api_key.is_some_and(reflected)
+        && !url.query_pairs().any(|(key, value)| {
+            !(key == "chainid" && value.parse::<u64>().is_ok()) && reflected(&value)
+        })
 }
 
 /// Loads an ABI from a local JSON file.
@@ -450,6 +472,52 @@ mod tests {
             if status.starts_with("403") {
                 assert!(message.contains("403"));
             }
+        }
+    }
+
+    #[test]
+    fn v2_explorer_preserves_diagnostics_but_never_reflects_secrets() {
+        for (body, key, expected) in [
+            (
+                r#"{"status":"0","result":"Invalid Address format"}"#,
+                None,
+                "Invalid Address format",
+            ),
+            (
+                r#"{"status":"0","result":"Free API access is not supported for this chain"}"#,
+                Some("secret-key"),
+                "Free API access",
+            ),
+            (
+                r#"{"status":"0","result":"unknown hidden%2Fkey"}"#,
+                Some("hidden/key"),
+                "error for contract",
+            ),
+            (
+                r#"{"status":"0","result":"unknown private/token"}"#,
+                None,
+                "error for contract",
+            ),
+            (
+                r#"{"status":"0","result":"unknown private%2Ftoken"}"#,
+                None,
+                "error for contract",
+            ),
+        ] {
+            let (url, _rx, handle) = serve_once(body);
+            let query = if body.contains("private") {
+                "chainid=1&token=private%2Ftoken"
+            } else {
+                "chainid=1"
+            };
+            let err = fetch_abi(&format!("{url}?{query}"), "0x1", key).unwrap_err();
+            handle.join().unwrap();
+            let message = format!("{err:#}");
+            assert!(message.contains(expected), "{message}");
+            assert!(
+                !message.contains("private") && !message.contains("hidden"),
+                "{message}"
+            );
         }
     }
 

@@ -18,6 +18,29 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing fixture: {}", path.display()))
 }
 
+#[test]
+fn init_uses_default_relative_path_and_preserves_existing_settings() {
+    let dir = tempfile::tempdir().expect("project");
+    let path = dir.path().join("foundry.toml");
+    let init = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_abi-typegen"))
+            .current_dir(dir.path())
+            .arg("init")
+            .output()
+            .expect("run init");
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read_to_string(&path).expect("read config")
+    };
+    let scaffold = init();
+    assert!(scaffold.starts_with("[abi-typegen]"));
+    let settings = "[profile.default]\noptimizer = true\n";
+    std::fs::write(&path, settings).expect("write settings");
+    let appended = init();
+    assert!(appended.starts_with(settings));
+    assert!(appended.ends_with(&scaffold));
+    assert_eq!(init(), appended);
+}
+
 fn default_config() -> Config {
     Config::from_toml_str("").unwrap()
 }

@@ -195,6 +195,11 @@ pub(super) fn clean(out_dir: &Path, stale: &[String]) -> Result<()> {
 /// intact and replacing a hard link does not truncate its other names.
 pub(super) fn write_file(path: &Path, content: &str, replace: bool) -> Result<()> {
     let parent = path.parent().context("output path has no parent")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     fs::create_dir_all(parent).with_context(|| format!("cannot create '{}'", parent.display()))?;
     let write = || -> std::io::Result<()> {
         let existing = if replace {
