@@ -97,6 +97,80 @@ fn modern_mutability_overrides_legacy_flags_without_changing_raw_abi() {
 }
 
 #[test]
+fn compiler_metadata_cannot_replace_the_abi_or_shadow_independent_doc_fallbacks() {
+    let abi = json!([{"type":"function","name":"quote","inputs":[],"outputs":[]}]);
+    let metadata = json!({
+        "settings":{"outputSelection":{"*":{"*":["abi","metadata"]}}},
+        "sources":{"Other.sol":{"urls":["ipfs://example"]}},
+        "output":{
+            "abi":[{"type":"function","name":"other"}],
+            "devdoc":{"methods":{"quote()":{"details":"Compiler details"}}},
+            "userdoc":false
+        }
+    });
+    for value in [metadata.clone(), Value::String(metadata.to_string())] {
+        let input = json!({
+            "metadata":value, "abi":abi,
+            "userdoc":{"methods":{"quote()":{"notice":"Top-level notice"}}}
+        });
+        let ir = parse_artifact("Book", &input.to_string()).expect("compiler artifact");
+        assert_eq!(ir.raw_abi, abi);
+        let doc = ir.functions[0]
+            .natspec
+            .as_ref()
+            .expect("merged documentation");
+        assert_eq!(doc.dev.as_deref(), Some("Compiler details"));
+        assert_eq!(doc.notice.as_deref(), Some("Top-level notice"));
+    }
+}
+
+#[test]
+fn malformed_optional_metadata_keeps_top_level_documentation() {
+    for metadata in [
+        json!("not encoded JSON"),
+        json!(r#"{"output":{"devdoc":{"details":"partial"}}} trailing"#),
+        json!(false),
+        json!(null),
+        json!(-1),
+        json!(42),
+        json!(0.25),
+        json!([{"devdoc":{"details":"wrong"}}]),
+        json!({"output":[{"details":"wrong"},null]}),
+        json!({"output":"{\"devdoc\":{\"details\":\"wrong\"}}"}),
+    ] {
+        let input = json!({"abi":[], "metadata":metadata, "devdoc":{"details":"fallback"}});
+        let ir = parse_artifact("Book", &input.to_string()).expect("valid ABI");
+        assert_eq!(
+            ir.natspec.expect("top-level docs").dev.as_deref(),
+            Some("fallback")
+        );
+    }
+}
+
+#[test]
+fn skipped_metadata_still_requires_valid_json() {
+    let input = r#"{"abi":[],"metadata":{"output":{"abi":[1,]}}}"#;
+    assert!(matches!(
+        parse_artifact("Book", input),
+        Err(ParseError::Json(_))
+    ));
+}
+
+#[test]
+fn metadata_keys_use_json_escapes_and_the_last_value() {
+    let input = r#"{"abi":[],"metadata":{
+        "output":{"userdoc":{"notice":"replaced"}},
+        "out\u0070ut":{"devdoc":{"details":"first"},"devdoc":{"details":"last"}}
+    }}"#;
+    let docs = parse_artifact("Book", input)
+        .expect("valid ABI")
+        .natspec
+        .expect("docs");
+    assert_eq!(docs.dev.as_deref(), Some("last"));
+    assert_eq!(docs.notice, None);
+}
+
+#[test]
 fn solc_error_doc_arrays_do_not_erase_other_natspec() {
     let abi = json!([
         {"type":"error","name":"Denied","inputs":[{"name":"user","type":"address"}]},

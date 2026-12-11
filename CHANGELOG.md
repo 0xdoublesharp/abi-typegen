@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Performance
+
+- Skip the duplicate ABI, source list, and settings when extracting NatSpec
+  from compiler metadata.
+
 ## [0.10.0] - 2026-12-11
 
 ### Changed

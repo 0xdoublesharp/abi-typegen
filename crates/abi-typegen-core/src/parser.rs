@@ -1,5 +1,8 @@
 //! Foundry artifact JSON parser — deserializes ABI and NatSpec into [`ContractIr`].
 
+mod metadata;
+
+use self::metadata::CompilerDocs;
 use crate::{signature::signature, types::*};
 use serde::Deserialize;
 use serde_json::Value;
@@ -62,7 +65,8 @@ type Result<T> = std::result::Result<T, ParseError>;
 #[derive(Deserialize)]
 struct Artifact {
     abi: Vec<Value>,
-    metadata: Option<Value>,
+    #[serde(default)]
+    metadata: CompilerDocs,
     devdoc: Option<Value>,
     userdoc: Option<Value>,
 }
@@ -393,20 +397,16 @@ pub fn parse_type_string(ty_str: &str) -> Result<SolType> {
 pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     let artifact: Artifact = serde_json::from_str(json)?;
 
-    // Foundry embeds metadata as a JSON object. solc can return encoded
-    // JSON or expose devdoc/userdoc directly in its combined output.
-    let metadata = match artifact.metadata {
-        Some(Value::String(encoded)) => serde_json::from_str(&encoded).ok(),
-        other => other,
-    };
-    let output = metadata.as_ref().and_then(|v| v.get("output"));
+    let output = artifact.metadata;
     let docs = Docs {
         dev: output
-            .and_then(|v| v.get("devdoc"))
+            .devdoc
+            .as_ref()
             .filter(|doc| doc.is_object())
             .or(artifact.devdoc.as_ref()),
         user: output
-            .and_then(|v| v.get("userdoc"))
+            .userdoc
+            .as_ref()
             .filter(|doc| doc.is_object())
             .or(artifact.userdoc.as_ref()),
     };
