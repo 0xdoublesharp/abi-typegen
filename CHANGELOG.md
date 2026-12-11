@@ -8,17 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+### Changed
+
+- Rust callers matching every `ParseError` variant must also handle
+  `TypeTooDeep`, `MissingName`, and `DuplicateItem`.
+- Regenerate bindings after upgrading. In ethers, select overloaded event
+  filters by signature, such as `contract.filters["Quote(uint16)"](id)`.
+  A Solidity method named `connect` is available as `connectFn`.
+
+### Added
+
+- Use `fetch --contracts` and `fetch --exclude` to choose which other
+  contracts appear alongside the imported contract in shared exports.
+
 ### Fixed
 
 - Keep handwritten files during cleanup, track stale bindings across output
   layouts, and preserve shared exports across consecutive ABI imports.
 - Correct case-only binding renames, handle compiler-versioned artifacts,
   and preserve symlinks when updating shared Foundry configuration.
-- Let `fetch` skip unrelated invalid artifacts and accept `--contracts` and
-  `--exclude` for the other bindings included in shared exports.
+- Let `fetch` skip unrelated invalid artifacts and show actionable explorer
+  errors while keeping credentials out of diagnostics.
 - Reject missing explicit configuration files and misspelled contract selections,
   honor TOML settings with Hardhat, and keep Foundry scaffolding out of Hardhat
-  configuration. Hide explorer credentials in help and request failures.
+  configuration. Hide explorer credentials in help.
 - Read legacy mutability flags and compiler NatSpec error arrays, reject malformed
   ABI items and excessive type nesting, and handle integer aliases in native codecs.
 - Bind Wagmi overloads to the correct selector and cache key. Preserve ethers
@@ -35,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- Require `serde_json` 1.0.157 or newer to address RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650, and RUSTSEC-2026-0659.
 - Resolve Elixir E2E advisories by upgrading `mint` to `1.11.0`
   (`EEF-CVE-2026-91043`, `EEF-CVE-2026-92103`, `EEF-CVE-2026-94194`) and
   overriding `idna` to `8.0.0` (`EEF-CVE-2026-117678`).
@@ -615,7 +632,9 @@ Initial release.
   propagation, and `as const` ABI exports for viem/wagmi inference.
 - Hardhat plugin and an npm wrapper that downloads platform-specific binaries.
 
-[Unreleased]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.3...v0.10.0
+[0.9.3]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.8.0...v0.9.0
