@@ -112,6 +112,8 @@ fn solc_error_doc_arrays_do_not_erase_other_natspec() {
         json!({"abi":abi,"metadata":metadata}),
         json!({"abi":abi,"metadata":metadata.to_string()}),
         json!({"abi":abi,"devdoc":output["devdoc"],"userdoc":output["userdoc"]}),
+        json!({"abi":abi,"metadata":{"output":{"devdoc":null,"userdoc":null}},
+            "devdoc":output["devdoc"],"userdoc":output["userdoc"]}),
     ] {
         let ir = parse_artifact("Example", &artifact.to_string()).expect("solc artifact");
         assert_eq!(

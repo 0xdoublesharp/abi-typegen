@@ -403,9 +403,11 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     let docs = Docs {
         dev: output
             .and_then(|v| v.get("devdoc"))
+            .filter(|doc| doc.is_object())
             .or(artifact.devdoc.as_ref()),
         user: output
             .and_then(|v| v.get("userdoc"))
+            .filter(|doc| doc.is_object())
             .or(artifact.userdoc.as_ref()),
     };
 
