@@ -13,6 +13,9 @@ const binary = process.env.ABI_TYPEGEN_BIN ?? fileURLToPath(new URL('../../targe
 const address = '0x0000000000000000000000000000000000000011';
 const other = '0x0000000000000000000000000000000000000022';
 const abi = [
+  { type: 'function', name: 'connect', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
+  { type: 'event', name: 'Quoted', inputs: [{ name: 'id', type: 'uint16', indexed: true }] },
+  { type: 'event', name: 'Quoted', inputs: [{ name: 'id', type: 'uint32', indexed: true }] },
   { type: 'function', name: 'quote', stateMutability: 'view', inputs: [{ name: 'amount', type: 'uint256' }], outputs: [{ type: 'uint256' }] },
   { type: 'function', name: 'quote', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }], outputs: [{ type: 'uint256' }] },
   { type: 'function', name: 'quoteUint256', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint256' }] },
@@ -93,6 +96,16 @@ try {
     const filter = contract.filters.Moved(null, address, null, other);
     const topics = target === 'ethers' ? await filter.getTopicFilter() : filter.topics;
     assert.deepEqual(topics, iface.encodeFilterTopics('Moved', [null, address, null, other]));
+    const reconnected = contract.connect(runner).connect(runner);
+    assert.equal((await reconnected.connectFn()).toString(), '6');
+    assert.equal(calls.at(-1), iface.encodeFunctionData('connect()', []));
+    await reconnected.quoteAddress(other);
+    assert.equal(calls.at(-1), iface.encodeFunctionData('quote(address)', [other]));
+    for (const signature of ['Quoted(uint16)', 'Quoted(uint32)']) {
+      const selected = reconnected.filters[signature](7);
+      const actual = target === 'ethers' ? await selected.getTopicFilter() : selected.topics;
+      assert.deepEqual(actual, iface.encodeFilterTopics(signature, [7]));
+    }
     console.log(`${target}: generated overload calls, alias collisions, nested tuples, keyword fields, and event topics passed`);
   }
 } finally {

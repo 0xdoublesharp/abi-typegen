@@ -177,7 +177,15 @@ deposit(uint256,address)  -> depositUint256Address
 Ethers wrappers use canonical ABI signatures to select the runtime method. Tuple
 and array inputs participate in signature naming. When aliases would collide with
 another alias or an existing method name, the ethers renderer adds a numeric
-suffix. Wagmi read, write, and event hooks share one module namespace. Functions
+suffix. An ABI method that conflicts with an SDK member gets an `Fn` suffix,
+so `contract.connectFn()` calls a Solidity function named `connect` and
+`contract.connect(runner)` keeps its SDK behavior. For overloaded ethers
+events, use the full signature, such as `contract.filters["Quote(uint16)"](id)`.
+
+Wagmi binds each overloaded function hook to its exact ABI entry and uses
+distinct read cache keys. Its event hook for an overloaded name watches the
+contract and forwards decoded logs from all overloads of that name.
+Wagmi read, write, and event hooks share one module namespace. Functions
 whose names differ only in casing or separators, such as `PREMIUM_PERIOD` and
 `premiumPeriod`, keep their original spelling in the hook name
 (`useTokenPREMIUM_PERIOD`, `useTokenPremiumPeriod`). Any remaining clash gets a

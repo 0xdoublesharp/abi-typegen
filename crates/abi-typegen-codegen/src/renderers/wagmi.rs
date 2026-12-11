@@ -44,7 +44,44 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
     // Always import Address from viem for hook signatures
     out.push_str("import type { Address } from 'viem';\n");
 
-    let (function_hooks, event_hooks) = hook_names(ir);
+    let mut counts = HashMap::new();
+    for f in &ir.functions {
+        *counts.entry(f.name.as_str()).or_insert(0usize) += 1;
+    }
+    let (function_hooks, event_hooks) = hook_names(ir, &counts);
+    // Viem cannot distinguish e.g. uint16 and uint32 at runtime. Bind each
+    // overload to its exact ABI entry while keeping custom errors decodable.
+    let indices = if counts.values().any(|&count| count > 1) {
+        ir.function_abi_indices()
+    } else {
+        HashMap::new()
+    };
+    let has_errors = !ir.errors.is_empty();
+    if has_errors && !indices.is_empty() {
+        out.push_str(&format!(
+            "\nconst contractErrors = {}Abi.filter(item => item.type === 'error');\n",
+            ir.name
+        ));
+    }
+    let abi_for_hook = |out: &mut String, f: &AbiFunction, hook_name: &str| {
+        let contract = &ir.name;
+        if counts[f.name.as_str()] > 1 {
+            let signature = f.signature();
+            if let Some(index) = indices.get(&signature) {
+                let name = format!("_{hook_name}Abi");
+                let errors = if has_errors {
+                    ", ...contractErrors"
+                } else {
+                    ""
+                };
+                out.push_str(&format!(
+                    "const {name} = [{contract}Abi[{index}]{errors}] as const;\n"
+                ));
+                return (name, Some(signature));
+            }
+        }
+        (format!("{contract}Abi"), None)
+    };
 
     // ── Read hooks ─────────────────────────────────────────────────────
     if has_read {
@@ -59,33 +96,28 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             }
 
             out.push('\n');
-
-            if f.inputs.is_empty() {
-                // No args — simple hook
-                out.push_str(&format!(
-                    "export function {}(address: Address) {{\n",
-                    hook_name
-                ));
-                out.push_str(&format!(
-                    "  return useReadContract({{\n    address,\n    abi: {}Abi,\n    functionName: '{}',\n  }});\n",
-                    ir.name,
-                    js_single_quoted(&f.name)
-                ));
-                out.push_str("}\n");
-            } else {
-                out.push_str(&format!(
-                    "export function {}(address: Address, args: {}) {{\n",
-                    hook_name,
-                    args_type(f)
-                ));
-                out.push_str(&format!(
-                    "  return useReadContract({{\n    address,\n    abi: {}Abi,\n    functionName: '{}',\n    args: [{}],\n  }});\n",
-                    ir.name,
-                    js_single_quoted(&f.name),
-                    arg_names(f)
-                ));
-                out.push_str("}\n");
+            let (abi, signature) = abi_for_hook(&mut out, f, hook_name);
+            let args = hook_args(f);
+            out.push_str(&format!("export function {hook_name}(address: Address"));
+            if let Some((ty, _)) = &args {
+                out.push_str(&format!(", args: {ty}"));
             }
+            out.push_str(&format!(
+                ") {{\n  return useReadContract({{\n    address,\n    abi: {abi},\n    functionName: '{}',\n",
+                js_single_quoted(&f.name)
+            ));
+            // Wagmi strips the ABI from the query key. Include the signature
+            // so two overloads called with the same value cannot share data.
+            if let Some(signature) = signature {
+                out.push_str(&format!(
+                    "    scopeKey: '{}',\n",
+                    js_single_quoted(&signature)
+                ));
+            }
+            if let Some((_, names)) = args {
+                out.push_str(&format!("    args: [{names}],\n"));
+            }
+            out.push_str("  });\n}\n");
         }
     }
 
@@ -103,8 +135,9 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
 
             let payable = matches!(f.state_mutability, StateMutability::Payable);
             let mut write_params = Vec::new();
-            if !f.inputs.is_empty() {
-                write_params.push(format!("args: {}", args_type(f)));
+            let args = hook_args(f);
+            if let Some((ty, _)) = &args {
+                write_params.push(format!("args: {ty}"));
             }
             if payable {
                 write_params.push("options?: { value?: bigint }".to_string());
@@ -112,6 +145,7 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             let write_params = write_params.join(", ");
 
             out.push('\n');
+            let (abi, _) = abi_for_hook(&mut out, f, hook_name);
             // The explicit return type keeps declaration emit from naming wagmi
             // internals such as `WriteContractErrorType` (TS2883).
             out.push_str(&format!(
@@ -121,13 +155,12 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             out.push_str("  const { writeContract, ...rest } = useWriteContract();\n");
             out.push_str("  return {\n    ...rest,\n");
             out.push_str(&format!(
-                "    write: ({}) =>\n      writeContract({{\n        address,\n        abi: {}Abi,\n        functionName: '{}',\n",
+                "    write: ({}) =>\n      writeContract({{\n        address,\n        abi: {abi},\n        functionName: '{}',\n",
                 write_params,
-                ir.name,
                 js_single_quoted(&f.name)
             ));
-            if !f.inputs.is_empty() {
-                out.push_str(&format!("        args: [{}],\n", arg_names(f)));
+            if let Some((_, names)) = args {
+                out.push_str(&format!("        args: [{names}],\n"));
             }
             if payable {
                 out.push_str("        value: options?.value,\n");
@@ -145,8 +178,15 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
             "// ── Event hooks ────────────────────────────────────────────────────────\n",
         );
 
+        let overloaded: HashSet<_> = ir
+            .events
+            .iter()
+            .zip(&event_hooks)
+            .filter(|(_, name)| name.is_none())
+            .map(|(event, _)| event.name.as_str())
+            .collect();
         for (ev, hook_name) in ir.events.iter().zip(&event_hooks) {
-            // Overloaded events share one hook; later overloads get none.
+            // Overloaded events share one hook.
             let Some(hook_name) = hook_name else {
                 continue;
             };
@@ -156,11 +196,23 @@ pub fn render_wagmi_file(ir: &ContractIr) -> String {
                 "export function {}(address: Address, listener: (log: any) => void) {{\n",
                 hook_name
             ));
+            let event_name = js_single_quoted(&ev.name);
             out.push_str(&format!(
-                "  return useWatchContractEvent({{\n    address,\n    abi: {}Abi,\n    eventName: '{}',\n    onLogs: (logs) => logs.forEach(listener),\n  }});\n",
-                ir.name,
-                js_single_quoted(&ev.name)
+                "  return useWatchContractEvent({{\n    address,\n    abi: {}Abi,\n",
+                ir.name
             ));
+            if overloaded.contains(ev.name.as_str()) {
+                // Viem's named topic filter selects just one overload. Watch
+                // the contract once and forward every matching decoded log.
+                out.push_str(&format!(
+                    "    onLogs: (logs) => logs.forEach((log) => {{\n      if (log.eventName === '{event_name}') listener(log);\n    }}),\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    eventName: '{event_name}',\n    onLogs: (logs) => logs.forEach(listener),\n"
+                ));
+            }
+            out.push_str("  });\n");
             out.push_str("}\n");
         }
     }
@@ -175,8 +227,11 @@ fn is_read(f: &AbiFunction) -> bool {
     )
 }
 
-/// Inline TypeScript object type for a function's inputs.
-fn args_type(f: &AbiFunction) -> String {
+/// Use one set of identifiers for the input type and the positional call.
+fn hook_args(f: &AbiFunction) -> Option<(String, String)> {
+    if f.inputs.is_empty() {
+        return None;
+    }
     let names = safe_param_names(f.inputs.iter().map(|p| p.name.as_str()));
     let fields: Vec<String> = f
         .inputs
@@ -188,16 +243,12 @@ fn args_type(f: &AbiFunction) -> String {
             format!("{}: {}", name, ts_type)
         })
         .collect();
-    format!("{{ {} }}", fields.join(", "))
-}
-
-/// Positional argument list that reads each input from `args`.
-fn arg_names(f: &AbiFunction) -> String {
-    safe_param_names(f.inputs.iter().map(|p| p.name.as_str()))
+    let positional = names
         .iter()
         .map(|name| format!("args.{name}"))
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    Some((format!("{{ {} }}", fields.join(", ")), positional))
 }
 
 /// Allocates one hook name per function and per distinct event name.
@@ -207,11 +258,10 @@ fn arg_names(f: &AbiFunction) -> String {
 /// PascalCase identically (`PREMIUM_PERIOD` and `premiumPeriod`) keep their
 /// original spelling instead. Any name still taken gets a numeric suffix.
 /// Event entries are `None` for later overloads of an already-named event.
-fn hook_names(ir: &ContractIr) -> (Vec<String>, Vec<Option<String>>) {
-    let mut name_counts: HashMap<&str, usize> = HashMap::new();
-    for f in &ir.functions {
-        *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
-    }
+fn hook_names(
+    ir: &ContractIr,
+    name_counts: &HashMap<&str, usize>,
+) -> (Vec<String>, Vec<Option<String>>) {
     let overload = |f: &AbiFunction| {
         if name_counts[f.name.as_str()] > 1 {
             overload_suffix(&f.inputs)

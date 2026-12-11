@@ -103,6 +103,33 @@ pub fn property_name(name: &str, index: usize) -> String {
     }
 }
 
+/// Keep tuple precision for small arrays without expanding a dimension from
+/// the ABI into an unbounded allocation. The byte limit also covers nesting.
+pub(crate) fn fixed_array_items(item: &str, size: usize) -> Option<String> {
+    if size > 256 || (item.len() + 2).saturating_mul(size) > 16 * 1024 {
+        return None;
+    }
+    Some(
+        std::iter::repeat_n(item, size)
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Preserve literal tuple positions for ordinary dimensions, even when the
+/// nested item type is too large to repeat verbatim.
+pub(crate) fn fixed_array_type(item: &str, size: usize, readonly: bool) -> String {
+    let prefix = if readonly { "readonly " } else { "" };
+    if let Some(items) = fixed_array_items(item, size) {
+        return format!("{prefix}[{items}]");
+    }
+    if let Some(items) = fixed_array_items("T", size) {
+        return format!("({item} extends infer T ? {prefix}[{items}] : never)");
+    }
+    let array = if readonly { "ReadonlyArray" } else { "Array" };
+    format!("({array}<{item}> & {{ readonly length: {size} }})")
+}
+
 /// Returns the TypeScript type string for a Solidity type.
 pub fn sol_type_to_ts(ty: &SolType, target: Target) -> String {
     match ty {
@@ -159,12 +186,7 @@ pub fn sol_type_to_ts(ty: &SolType, target: Target) -> String {
         SolType::FixedArray(inner, n) => {
             let inner_ts = sol_type_to_ts(inner, target);
             match target {
-                Target::Viem => {
-                    let items = std::iter::repeat_n(inner_ts.as_str(), *n)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    format!("readonly [{}]", items)
-                }
+                Target::Viem => fixed_array_type(&inner_ts, *n, true),
                 Target::Ethers | Target::Web3 => format!("{}[]", inner_ts),
             }
         }

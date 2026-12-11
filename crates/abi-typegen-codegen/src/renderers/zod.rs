@@ -1,7 +1,7 @@
 use crate::naming::Scope;
 use crate::type_mapper::{
-    overload_suffix, overload_suffix_from_sol_types, property_name, safe_param_name,
-    safe_param_names,
+    fixed_array_items, overload_suffix, overload_suffix_from_sol_types, property_name,
+    safe_param_name, safe_param_names,
 };
 use abi_typegen_core::types::{
     AbiConstructor, AbiError, AbiEvent, AbiEventParam, AbiFunction, AbiParam, ContractIr, NatSpec,
@@ -335,10 +335,10 @@ fn render_sol_type_schema(ty: &SolType) -> String {
         SolType::Array(inner) => format!("z.array({})", render_sol_type_schema(inner)),
         SolType::FixedArray(inner, size) => {
             let inner_schema = render_sol_type_schema(inner);
-            let items = std::iter::repeat_n(inner_schema.as_str(), *size)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("z.tuple([{}])", items)
+            match fixed_array_items(&inner_schema, *size) {
+                Some(items) => format!("z.tuple([{items}])"),
+                None => format!("z.array({inner_schema}).length({size})"),
+            }
         }
         SolType::Tuple(components) => render_tuple_schema(components),
     }

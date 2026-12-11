@@ -1,26 +1,38 @@
-use crate::type_mapper::{overload_suffix, safe_param_names};
-use abi_typegen_core::types::{AbiEvent, AbiFunction, SolType};
+use crate::type_mapper::overload_suffix;
+use abi_typegen_core::types::{AbiEvent, AbiFunction, AbiParam, SolType, TupleComponent};
 use std::collections::{HashMap, HashSet};
 
-/// Allocates overload aliases without hiding real methods or another alias.
-///
-/// When `reserve_filters` is true (the contract emits a `filters` block for
-/// non-anonymous events), a Solidity function named `filters` receives an alias
-/// so the generated interface does not declare duplicate `filters` members.
-pub(super) fn method_names(functions: &[AbiFunction], reserve_filters: bool) -> Vec<String> {
+const OBJECT_MEMBERS: &[&str] = &[
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+    "__proto__",
+    "constructor",
+    "hasOwnProperty",
+    "isPrototypeOf",
+    "propertyIsEnumerable",
+    "toLocaleString",
+    "toString",
+    "valueOf",
+];
+
+/// The SDK resolves its own properties before ABI methods, including on
+/// contracts with no events. Aliases must avoid those names too (e.g. an
+/// overloaded `get(address)` would otherwise replace ethers v6's `getAddress`).
+pub(super) fn method_names(functions: &[AbiFunction], sdk_members: &[&str]) -> Vec<String> {
+    let reserved = |name: &str| {
+        name == "then" || OBJECT_MEMBERS.contains(&name) || sdk_members.contains(&name)
+    };
     let mut counts = HashMap::new();
     let mut used: HashSet<String> = functions.iter().map(|f| f.name.clone()).collect();
-    if reserve_filters {
-        used.insert("filters".to_string());
-    }
     for function in functions {
         *counts.entry(function.name.as_str()).or_insert(0) += 1;
     }
     functions
         .iter()
         .map(|function| {
-            let collides_filters = reserve_filters && function.name == "filters";
-            if counts[function.name.as_str()] == 1 && !collides_filters {
+            if counts[function.name.as_str()] == 1 && !reserved(&function.name) {
                 return function.name.clone();
             }
             let base = if counts[function.name.as_str()] > 1 {
@@ -30,7 +42,7 @@ pub(super) fn method_names(functions: &[AbiFunction], reserve_filters: bool) -> 
             };
             let mut candidate = base.clone();
             let mut suffix = 2;
-            while !used.insert(candidate.clone()) {
+            while reserved(&candidate) || !used.insert(candidate.clone()) {
                 candidate = format!("{base}_{suffix}");
                 suffix += 1;
             }
@@ -39,23 +51,33 @@ pub(super) fn method_names(functions: &[AbiFunction], reserve_filters: bool) -> 
         .collect()
 }
 
-/// Canonical ABI event signature (e.g. `Transfer(address,address,uint256)`).
-pub(super) fn event_signature(event: &AbiEvent) -> String {
-    format!(
-        "{}({})",
-        event.name,
-        event
-            .inputs
-            .iter()
-            .map(|input| canonical_type(&input.ty))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+/// Ethers v5 omits ambiguous bare filter names and v6 throws on lookup.
+/// Both expose each overload under its canonical signature.
+pub(super) fn event_filters(events: &[AbiEvent], render: fn(&AbiEvent, &str) -> String) -> String {
+    if events.is_empty() {
+        return String::new();
+    }
+    let mut counts = HashMap::new();
+    for event in events {
+        *counts.entry(event.name.as_str()).or_insert(0) += 1;
+    }
+    let mut out = String::from("  filters: {\n");
+    for event in events {
+        if counts[event.name.as_str()] > 1 {
+            let key = serde_json::to_string(&event.signature())
+                .expect("event signatures serialize as JSON strings");
+            out.push_str(&render(event, &key));
+        } else {
+            out.push_str(&render(event, &event.name));
+        }
+    }
+    out.push_str("  };\n");
+    out
 }
 
 /// Returns whether a tuple output type renders as an intersection (`[...] & { ... }`)
 /// and therefore needs parentheses when wrapped in `[]`.
-pub(super) fn tuple_output_is_intersection(ty: &SolType) -> bool {
+fn tuple_output_is_intersection(ty: &SolType) -> bool {
     match ty {
         SolType::Tuple(components) => components
             .iter()
@@ -74,98 +96,135 @@ pub(super) fn tuple_output_is_intersection(ty: &SolType) -> bool {
 
 /// Returns whether `name` collides with a property inherited from `Array.prototype`
 /// or `Object.prototype` on an ethers tuple `Result`.
-pub(super) fn is_tuple_property_name(name: &str) -> bool {
-    matches!(
-        name,
-        "length"
-            | "constructor"
-            | "valueOf"
-            | "hasOwnProperty"
-            | "isPrototypeOf"
-            | "propertyIsEnumerable"
-            | "toString"
-            | "toLocaleString"
-            | "at"
-            | "fill"
-            | "copyWithin"
-            | "pop"
-            | "push"
-            | "concat"
-            | "join"
-            | "reverse"
-            | "shift"
-            | "slice"
-            | "sort"
-            | "splice"
-            | "unshift"
-            | "indexOf"
-            | "lastIndexOf"
-            | "every"
-            | "some"
-            | "forEach"
-            | "map"
-            | "filter"
-            | "reduce"
-            | "reduceRight"
-            | "find"
-            | "findIndex"
-            | "findLast"
-            | "findLastIndex"
-            | "entries"
-            | "keys"
-            | "values"
-            | "includes"
-            | "flatMap"
-            | "flat"
-            | "toReversed"
-            | "toSorted"
-            | "toSpliced"
-            | "with"
-    )
+fn is_tuple_property_name(name: &str) -> bool {
+    OBJECT_MEMBERS.contains(&name)
+        || matches!(
+            name,
+            "length"
+                | "at"
+                | "fill"
+                | "copyWithin"
+                | "pop"
+                | "push"
+                | "concat"
+                | "join"
+                | "reverse"
+                | "shift"
+                | "slice"
+                | "sort"
+                | "splice"
+                | "unshift"
+                | "indexOf"
+                | "lastIndexOf"
+                | "every"
+                | "some"
+                | "forEach"
+                | "map"
+                | "filter"
+                | "reduce"
+                | "reduceRight"
+                | "find"
+                | "findIndex"
+                | "findLast"
+                | "findLastIndex"
+                | "entries"
+                | "keys"
+                | "values"
+                | "includes"
+                | "flatMap"
+                | "flat"
+                | "toReversed"
+                | "toSorted"
+                | "toSpliced"
+                | "with"
+        )
 }
 
 /// Name for the trailing overrides parameter that no ABI input already uses.
-pub(super) fn overrides_param_name(function: &AbiFunction) -> String {
+pub(super) fn overrides_param_name(names: &[String]) -> String {
     let mut name = "overrides".to_string();
-    let names = safe_param_names(function.inputs.iter().map(|input| input.name.as_str()));
     while names.contains(&name) {
         name.insert(0, '_');
     }
     name
 }
 
-/// Canonical ABI signature used to select the actual ethers runtime method.
-pub(super) fn function_signature(function: &AbiFunction) -> String {
-    format!(
-        "{}({})",
-        function.name,
-        function
-            .inputs
+/// The ethers tuple coder accepts objects only if every component has a
+/// unique name. Its duplicate-name check also sees Object.prototype members.
+pub(super) fn tuple_input_type(
+    components: &[TupleComponent],
+    render: fn(&SolType) -> String,
+) -> String {
+    let mut names = HashSet::new();
+    let positional = components.iter().any(|c| {
+        c.name.is_empty() || OBJECT_MEMBERS.contains(&c.name.as_str()) || !names.insert(&c.name)
+    });
+    if positional {
+        let items = components.iter().map(|c| render(&c.ty)).collect::<Vec<_>>();
+        format!("[{}]", items.join(", "))
+    } else {
+        let fields = components
             .iter()
-            .map(|input| canonical_type(&input.ty))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+            .map(|c| format!("{}: {}", c.name, render(&c.ty)))
+            .collect::<Vec<_>>();
+        format!("{{ {} }}", fields.join("; "))
+    }
 }
 
-fn canonical_type(ty: &SolType) -> String {
-    match ty {
-        SolType::Uint(bits) => format!("uint{bits}"),
-        SolType::Int(bits) => format!("int{bits}"),
-        SolType::Bool => "bool".into(),
-        SolType::Address => "address".into(),
-        SolType::Bytes => "bytes".into(),
-        SolType::BytesN(size) => format!("bytes{size}"),
-        SolType::StringType => "string".into(),
-        SolType::Array(inner) => format!("{}[]", canonical_type(inner)),
-        SolType::FixedArray(inner, size) => format!("{}[{size}]", canonical_type(inner)),
-        SolType::Tuple(fields) => format!(
-            "({})",
-            fields
-                .iter()
-                .map(|field| canonical_type(&field.ty))
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
+/// Render each result exactly once, including in multi-output calls.
+pub(super) fn read_result_type(outputs: &[AbiParam], render: fn(&SolType) -> String) -> String {
+    let result = match outputs {
+        [] => "void".into(),
+        [only] => render(&only.ty),
+        many => render_tuple_output_type(many.iter().map(|p| (p.name.as_str(), render(&p.ty)))),
+    };
+    format!("Promise<{result}>")
+}
+
+pub(super) fn render_tuple_output_type<'a>(
+    items: impl IntoIterator<Item = (&'a str, String)>,
+) -> String {
+    let items: Vec<_> = items.into_iter().collect();
+    let mut counts = HashMap::new();
+    let mut tuple = String::from("[");
+    for (index, (name, ty)) in items.iter().enumerate() {
+        if index > 0 {
+            tuple.push_str(", ");
+        }
+        tuple.push_str(ty);
+        *counts.entry(*name).or_insert(0) += 1;
+    }
+    tuple.push(']');
+
+    // Avoid recursively doubling the text of nested named results. Refer to
+    // the positional types once the tuple gets large.
+    let compact = tuple.len() > 4096;
+    let mut fields = Vec::new();
+    for (index, (name, ty)) in items.iter().enumerate() {
+        if name.is_empty() || is_tuple_property_name(name) || counts[name] != 1 {
+            continue;
+        }
+        fields.push(if compact {
+            format!("{name}: T[{index}]")
+        } else {
+            format!("{name}: {ty}")
+        });
+    }
+    if fields.is_empty() {
+        return tuple;
+    }
+    let fields = fields.join("; ");
+    if compact {
+        format!("({tuple} extends infer T extends unknown[] ? T & {{ {fields} }} : never)")
+    } else {
+        format!("{tuple} & {{ {fields} }}")
+    }
+}
+
+pub(super) fn render_array_type(inner_sol: &SolType, inner: &str) -> String {
+    if tuple_output_is_intersection(inner_sol) {
+        format!("({inner})[]")
+    } else {
+        format!("{inner}[]")
     }
 }

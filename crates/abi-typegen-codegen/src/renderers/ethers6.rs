@@ -1,13 +1,37 @@
 use super::ethers_common::{
-    event_signature, function_signature, is_tuple_property_name, method_names,
-    overrides_param_name, tuple_output_is_intersection,
+    event_filters, method_names, overrides_param_name, read_result_type, render_array_type,
+    render_tuple_output_type, tuple_input_type,
 };
-use crate::naming::Scope;
-use crate::type_mapper::{property_name, safe_param_names};
-use abi_typegen_core::types::{
-    AbiEvent, AbiFunction, AbiParam, ContractIr, SolType, StateMutability,
-};
-use std::collections::HashMap;
+use crate::type_mapper::{fixed_array_type, safe_param_names};
+use abi_typegen_core::types::{AbiEvent, AbiFunction, ContractIr, SolType, StateMutability};
+
+const ETHERS6_CONTRACT_MEMBERS: &[&str] = &[
+    "addListener",
+    "attach",
+    "connect",
+    "deploymentTransaction",
+    "emit",
+    "fallback",
+    "filters",
+    "getAddress",
+    "getDeployedCode",
+    "getEvent",
+    "getFunction",
+    "getTransactionReceipt",
+    "interface",
+    "listenerCount",
+    "listeners",
+    "off",
+    "on",
+    "once",
+    "queryFilter",
+    "queryTransaction",
+    "removeAllListeners",
+    "removeListener",
+    "runner",
+    "target",
+    "waitForDeployment",
+];
 
 /// Generates `<ContractName>.ethers.ts` — a typed ethers v6 contract interface.
 pub fn render_ethers_file(ir: &ContractIr) -> String {
@@ -32,52 +56,24 @@ pub fn render_ethers_file(ir: &ContractIr) -> String {
         ir.name, ir.name
     ));
 
-    let has_filters = !ir.events.is_empty();
-
     // Methods are declared standalone (not extending Contract) to avoid index
     // signature conflicts with ethers v6's BaseContractMethod constraint, then
     // combined with BaseContract below.
     out.push_str(&format!("export interface {}Methods {{\n", ir.name));
 
-    let names = method_names(&ir.functions, has_filters);
+    let names = method_names(&ir.functions, ETHERS6_CONTRACT_MEMBERS);
     for (function, name) in ir.functions.iter().zip(&names) {
         out.push_str(&render_function_sig(name, function));
     }
 
-    // Event filters
-    if has_filters {
-        let mut event_counts: HashMap<&str, usize> = HashMap::new();
-        for event in &ir.events {
-            *event_counts.entry(event.name.as_str()).or_insert(0) += 1;
-        }
-        out.push_str("  filters: {\n");
-        for event in &ir.events {
-            out.push_str(&render_event_filter(event, &event.name));
-            if event_counts[event.name.as_str()] > 1 {
-                let sig_key = serde_json::to_string(&event_signature(event))
-                    .expect("event signatures serialize as JSON strings");
-                out.push_str(&render_event_filter(event, &sig_key));
-            }
-        }
-        out.push_str("  };\n");
-    }
-
+    out.push_str(&event_filters(&ir.events, render_event_filter));
     out.push_str("}\n\n");
 
-    // BaseContract supplies getAddress(), interface, target, on(),
-    // queryFilter(), and the rest. Generated members replace same-named ones,
-    // and connect() keeps the generated type unless the ABI defines `connect`.
+    // Keep the SDK's connect method even when the ABI defines a namesake.
     let name = &ir.name;
-    let has_abi_connect = names.iter().any(|n| n == "connect");
-    if has_abi_connect {
-        out.push_str(&format!(
-            "export type {name}Contract = Omit<{base_contract_type}, keyof {name}Methods> & {name}Methods;\n\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "export type {name}Contract = Omit<{base_contract_type}, keyof {name}Methods | 'connect'> &\n  {name}Methods & {{\n    connect(runner: ContractRunner | null): {name}Contract;\n  }};\n\n"
-        ));
-    }
+    out.push_str(&format!(
+        "export type {name}Contract = Omit<{base_contract_type}, keyof {name}Methods | 'connect'> &\n  {name}Methods & {{\n    connect(runner: ContractRunner | null): {name}Contract;\n  }};\n\n"
+    ));
 
     // connect factory function
     out.push_str(&format!(
@@ -99,16 +95,14 @@ pub fn render_ethers_file(ir: &ContractIr) -> String {
         out.push_str(&format!("{name}Contract => {{\n"));
         out.push_str("    Object.assign(target, {\n");
         for (function, alias_name) in aliases {
-            let signature = serde_json::to_string(&function_signature(function))
+            let signature = serde_json::to_string(&function.signature())
                 .expect("function signatures serialize as JSON strings");
             out.push_str(&format!(
                 "      {}: target.getFunction({}),\n",
                 alias_name, signature
             ));
         }
-        if !has_abi_connect {
-            out.push_str("      connect: (nextRunner: ContractRunner | null) => attachAliases(Contract.prototype.connect.call(target, nextRunner) as Contract),\n");
-        }
+        out.push_str("      connect: (nextRunner: ContractRunner | null) => attachAliases(Contract.prototype.connect.call(target, nextRunner) as Contract),\n");
         out.push_str("    });\n");
         out.push_str(&format!(
             "    return target as unknown as {name}Contract;\n"
@@ -142,7 +136,7 @@ fn render_function_sig(method_name: &str, f: &AbiFunction) -> String {
         .map(|(i, p)| format!("{}: {}", names[i], sol_type_to_ethers_input(&p.ty)))
         .chain(std::iter::once(format!(
             "{}?: {}",
-            overrides_param_name(f),
+            overrides_param_name(&names),
             overrides_type
         )))
         .collect::<Vec<_>>()
@@ -150,16 +144,7 @@ fn render_function_sig(method_name: &str, f: &AbiFunction) -> String {
 
     let return_type = match f.state_mutability {
         StateMutability::Pure | StateMutability::View => {
-            let out_types: Vec<String> = f
-                .outputs
-                .iter()
-                .map(|p| sol_type_to_ethers_output(&p.ty))
-                .collect();
-            match out_types.len() {
-                0 => "Promise<void>".into(),
-                1 => format!("Promise<{}>", out_types[0]),
-                _ => render_multi_output_type(&f.outputs),
-            }
+            read_result_type(&f.outputs, sol_type_to_ethers_output)
         }
         StateMutability::NonPayable | StateMutability::Payable => {
             "Promise<ContractTransactionResponse>".into()
@@ -203,28 +188,9 @@ fn sol_type_to_ethers_input(ty: &SolType) -> String {
         SolType::Bytes | SolType::BytesN(_) => "BytesLike".into(),
         SolType::Array(inner) => format!("{}[]", sol_type_to_ethers_input(inner)),
         SolType::FixedArray(inner, n) => {
-            render_tuple_type(std::iter::repeat_with(|| sol_type_to_ethers_input(inner)).take(*n))
+            fixed_array_type(&sol_type_to_ethers_input(inner), *n, false)
         }
-        SolType::Tuple(components) => {
-            if components.iter().all(|c| c.name.is_empty()) {
-                return render_tuple_type(
-                    components.iter().map(|c| sol_type_to_ethers_input(&c.ty)),
-                );
-            }
-            let mut scope = Scope::default();
-            let fields: Vec<String> = components
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    format!(
-                        "{}: {}",
-                        scope.claim(&property_name(&c.name, i)),
-                        sol_type_to_ethers_input(&c.ty)
-                    )
-                })
-                .collect();
-            format!("{{ {} }}", fields.join("; "))
-        }
+        SolType::Tuple(components) => tuple_input_type(components, sol_type_to_ethers_input),
     }
 }
 
@@ -237,7 +203,7 @@ fn sol_type_to_ethers_output(ty: &SolType) -> String {
         SolType::Bytes | SolType::BytesN(_) => "string".into(),
         SolType::Array(inner) => render_array_type(inner, &sol_type_to_ethers_output(inner)),
         SolType::FixedArray(inner, n) => {
-            render_tuple_type(std::iter::repeat_with(|| sol_type_to_ethers_output(inner)).take(*n))
+            fixed_array_type(&sol_type_to_ethers_output(inner), *n, false)
         }
         SolType::Tuple(components) => {
             let item_types = components.iter().map(|component| {
@@ -247,62 +213,6 @@ fn sol_type_to_ethers_output(ty: &SolType) -> String {
             });
             render_tuple_output_type(item_types)
         }
-    }
-}
-
-fn render_multi_output_type(outputs: &[AbiParam]) -> String {
-    let item_types = outputs.iter().map(|param| {
-        let ty = sol_type_to_ethers_output(&param.ty);
-        let name = param.name.as_str();
-        (name, ty)
-    });
-    format!("Promise<{}>", render_tuple_output_type(item_types))
-}
-
-fn render_tuple_output_type<'a>(items: impl IntoIterator<Item = (&'a str, String)>) -> String {
-    let items: Vec<(&str, String)> = items.into_iter().collect();
-    let tuple = render_tuple_type(items.iter().map(|(_, ty)| ty.clone()));
-    if items.iter().all(|(name, _)| name.is_empty()) {
-        return tuple;
-    }
-
-    let fields: Vec<String> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (name, ty))| {
-            let name = safe_tuple_field_name(name, i)?;
-            Some(format!("{}: {}", name, ty))
-        })
-        .collect();
-    if fields.is_empty() {
-        tuple
-    } else {
-        format!("{} & {{ {} }}", tuple, fields.join("; "))
-    }
-}
-
-fn render_tuple_type(items: impl IntoIterator<Item = String>) -> String {
-    format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
-}
-
-fn render_array_type(inner_sol: &SolType, inner: &str) -> String {
-    if tuple_output_is_intersection(inner_sol) {
-        format!("({})[]", inner)
-    } else {
-        format!("{}[]", inner)
-    }
-}
-
-fn safe_tuple_field_name(name: &str, index: usize) -> Option<String> {
-    if name.is_empty() {
-        return None;
-    }
-
-    let name = property_name(name, index);
-    if is_tuple_property_name(&name) {
-        None
-    } else {
-        Some(name)
     }
 }
 
@@ -384,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_connect_function_replaces_base_connect() {
+    fn abi_connect_is_bound_separately_from_base_connect() {
         let ir = abi_typegen_core::parser::parse_artifact(
             "Bridge",
             r#"{"abi":[{"type":"function","name":"connect","stateMutability":"nonpayable",
@@ -392,8 +302,13 @@ mod tests {
         )
         .unwrap();
         let out = render_ethers_file(&ir);
+        assert!(out.contains("connectFn(peer: AddressLike"), "{out}");
         assert!(
-            out.contains("export type BridgeContract = Omit<BaseContract, keyof BridgeMethods> & BridgeMethods;"),
+            out.contains(r#"connectFn: target.getFunction("connect(address)")"#),
+            "{out}"
+        );
+        assert!(
+            out.contains("connect(runner: ContractRunner | null): BridgeContract;"),
             "{out}"
         );
     }

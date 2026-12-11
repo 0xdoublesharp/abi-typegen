@@ -1,4 +1,3 @@
-use super::ethers_common::function_signature;
 use crate::naming::Scope;
 use crate::type_mapper::{Target, property_name, safe_param_names, sol_type_to_ts};
 use abi_typegen_core::types::{AbiFunction, AbiParam, ContractIr, SolType, StateMutability};
@@ -46,7 +45,7 @@ pub fn render_web3js_file(ir: &ContractIr) -> String {
         // by argument count, and under its canonical signature.
         out.push_str(&render_method(name, &f.name, f));
         if name_counts[f.name.as_str()] > 1 {
-            let key = serde_json::to_string(&function_signature(f))
+            let key = serde_json::to_string(&f.signature())
                 .expect("function signatures serialize as JSON strings");
             out.push_str(&render_method(name, &key, f));
         }
