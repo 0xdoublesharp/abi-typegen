@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Skip the duplicate ABI, source list, and settings when extracting NatSpec
   from compiler metadata.
+- Parse larger contract selections concurrently while preserving output and
+  error order. JSON export releases each decoded ABI as it writes the result
+  into the output buffer.
 
 ## [0.10.0] - 2026-12-11
 

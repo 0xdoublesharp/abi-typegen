@@ -1,5 +1,6 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+mod artifacts;
 mod fetch;
 mod output;
 
@@ -756,26 +757,14 @@ fn write_generation(
 fn render_artifacts(
     config: &Config,
     artifacts: &[(String, PathBuf)],
-    mut fetched: Option<ContractIr>,
+    fetched: Option<ContractIr>,
 ) -> Result<(output::Files, usize)> {
-    let importing = fetched.is_some();
     let mut files = output::Files::new();
     let mut owners = std::collections::HashMap::new();
     let mut namespace_owners = std::collections::HashMap::new();
     let mut contract_names = Vec::new();
     let outputs = target_configs(config);
-    for (name, path) in artifacts {
-        let ir = match fetched.take_if(|ir| ir.name == *name) {
-            Some(ir) => ir,
-            None => match read_artifact(name, path) {
-                Ok(ir) => ir,
-                Err(error) if importing => {
-                    eprintln!("abi-typegen: skipping '{name}': {error:#}");
-                    continue;
-                }
-                Err(error) => return Err(error),
-            },
-        };
+    artifacts::visit(artifacts, fetched, |name, ir| {
         let mut abi = None;
         for (prefix, target_config) in &outputs {
             if *target_config.target() == Target::Elixir && target_config.wrappers {
@@ -869,8 +858,9 @@ fn render_artifacts(
                 files.insert(filename, content);
             }
         }
-        contract_names.push(name.clone());
-    }
+        contract_names.push(name.to_owned());
+        Ok(())
+    })?;
     for (prefix, target_config) in &outputs {
         if contract_names.is_empty() {
             continue;
@@ -913,13 +903,6 @@ fn render_artifacts(
         }
     }
     Ok((files, contract_names.len()))
-}
-
-fn read_artifact(name: &str, path: &Path) -> Result<abi_typegen_core::types::ContractIr> {
-    let json = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read artifact '{}'", path.display()))?;
-    parse_artifact(name, &json)
-        .with_context(|| format!("cannot parse artifact '{}'", path.display()))
 }
 
 /// Compares generated content in memory against existing output.
@@ -1222,22 +1205,30 @@ fn run_json(config: &Config, pretty: bool) -> Result<()> {
             config.artifacts_dir.display()
         );
     }
-    let ir_list = collect_json_summaries(config)?;
-    let output = if pretty {
-        serde_json::to_string_pretty(&ir_list)?
-    } else {
-        serde_json::to_string(&ir_list)?
-    };
-    println!("{}", output);
+    println!("{}", json_output(config, pretty)?);
     Ok(())
 }
 
-fn collect_json_summaries(config: &Config) -> Result<Vec<serde_json::Value>> {
-    let artifacts = selected_artifacts(config)?;
-    let mut ir_list = Vec::with_capacity(artifacts.len());
+fn json_output(config: &Config, pretty: bool) -> Result<String> {
+    // Buffer the final bytes so a late parse error never prints partial JSON.
+    // Each contract's decoded ABI can be dropped as soon as it is serialized.
+    let mut bytes = Vec::new();
+    if pretty {
+        serialize_summaries(config, &mut serde_json::Serializer::pretty(&mut bytes))?;
+    } else {
+        serialize_summaries(config, &mut serde_json::Serializer::new(&mut bytes))?;
+    }
+    Ok(String::from_utf8(bytes)?)
+}
 
-    for (name, path) in &artifacts {
-        let ir = read_artifact(name, path)?;
+fn serialize_summaries(
+    config: &Config,
+    serializer: impl serde::Serializer<Ok = (), Error = serde_json::Error>,
+) -> Result<()> {
+    use serde::ser::SerializeSeq;
+    let artifacts = selected_artifacts(config)?;
+    let mut list = serializer.serialize_seq(Some(artifacts.len()))?;
+    artifacts::visit(&artifacts, None, |_, ir| {
         let mut summary = serde_json::json!({
             "name": ir.name,
             "functions": ir.functions.len(), "events": ir.events.len(),
@@ -1245,10 +1236,11 @@ fn collect_json_summaries(config: &Config) -> Result<Vec<serde_json::Value>> {
             "has_fallback": ir.has_fallback, "has_receive": ir.has_receive,
         });
         summary["abi"] = ir.raw_abi;
-        ir_list.push(summary);
-    }
-
-    Ok(ir_list)
+        list.serialize_element(&summary)?;
+        Ok(())
+    })?;
+    list.end()?;
+    Ok(())
 }
 
 #[cfg(test)]
