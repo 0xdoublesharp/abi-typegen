@@ -3,6 +3,7 @@ use alloy_json_abi::{JsonAbi, parser::TypeSpecifier};
 use alloy_primitives::{Address, B256, Function, I256, U256};
 use serde_json::Value as Json;
 use std::{
+    collections::VecDeque,
     fmt::Write,
     sync::{Arc, RwLock},
 };
@@ -104,31 +105,42 @@ fn parse_abi(source: &str) -> Result<JsonAbi> {
     serde_json::from_value(abi).map_err(err)
 }
 
-// A call followed by a decode, or a stream of logs, normally reuses the same
-// ABI. Retain one bounded entry by content, never a borrowed FFI pointer.
+// Native clients often alternate between a few contracts. Keep owned keys
+// under a shared byte budget, with FIFO eviction so hits only need a read lock.
+const MAX_CACHED_ABIS: usize = 4;
 const MAX_CACHED_ABI_BYTES: usize = 256 * 1024;
-type AbiCache = RwLock<Option<(String, Arc<JsonAbi>)>>;
-static LAST_ABI: AbiCache = RwLock::new(None);
+type AbiCache = RwLock<VecDeque<(String, Arc<JsonAbi>)>>;
+static ABIS: AbiCache = RwLock::new(VecDeque::new());
 
 fn parse_cached(source: &str, cache: &AbiCache) -> Result<Arc<JsonAbi>> {
     if source.len() > MAX_CACHED_ABI_BYTES {
         return parse_abi(source).map(Arc::new);
     }
-    if let Ok(entry) = cache.read()
-        && let Some((key, abi)) = entry.as_ref()
-        && key == source
+    if let Ok(entries) = cache.read()
+        && let Some((_, abi)) = entries.iter().find(|(key, _)| key == source)
     {
         return Ok(Arc::clone(abi));
     }
     let abi = Arc::new(parse_abi(source)?);
-    if let Ok(mut entry) = cache.write() {
-        *entry = Some((source.to_owned(), Arc::clone(&abi)));
+    if let Ok(mut entries) = cache.write() {
+        // Another thread may have inserted the same ABI while we parsed it.
+        if let Some((_, existing)) = entries.iter().find(|(key, _)| key == source) {
+            return Ok(Arc::clone(existing));
+        }
+        let mut bytes = source.len() + entries.iter().map(|(key, _)| key.len()).sum::<usize>();
+        while entries.len() >= MAX_CACHED_ABIS || bytes > MAX_CACHED_ABI_BYTES {
+            let Some((key, _)) = entries.pop_front() else {
+                break;
+            };
+            bytes -= key.len();
+        }
+        entries.push_back((source.to_owned(), Arc::clone(&abi)));
     }
     Ok(abi)
 }
 
 fn parse(source: &str) -> Result<Arc<JsonAbi>> {
-    parse_cached(source, &LAST_ABI)
+    parse_cached(source, &ABIS)
 }
 
 fn item_name(signature: &str) -> &str {
@@ -367,6 +379,44 @@ pub(crate) fn encode_constructor(abi: &str, bytecode: &[u8], args: &[Value]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_reuses_alternating_contracts_within_count_and_byte_limits() {
+        let cache = AbiCache::default();
+        let a = "[]";
+        let b = r#"[{"type":"constructor"}]"#;
+        let first = parse_cached(a, &cache).expect("first");
+        let second = parse_cached(b, &cache).expect("second");
+        for _ in 0..8 {
+            assert!(Arc::ptr_eq(
+                &first,
+                &parse_cached(a, &cache).expect("reuse first")
+            ));
+            assert!(Arc::ptr_eq(
+                &second,
+                &parse_cached(b, &cache).expect("reuse second")
+            ));
+        }
+        for padding in 1..MAX_CACHED_ABIS {
+            parse_cached(&(" ".repeat(padding) + a), &cache).expect("extra ABI");
+        }
+        {
+            let entries = cache.read().expect("read cache");
+            assert_eq!(entries.len(), MAX_CACHED_ABIS);
+            assert_eq!(entries[0].0, b);
+        }
+        let large = " ".repeat(MAX_CACHED_ABI_BYTES - a.len()) + a;
+        let parsed = parse_cached(&large, &cache).expect("large ABI");
+        assert_eq!(cache.read().expect("read cache").len(), 1);
+        assert!(Arc::ptr_eq(
+            &parsed,
+            &parse_cached(&large, &cache).expect("reuse large")
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &parse_cached(a, &cache).expect("evicted ABI")
+        ));
+    }
 
     #[test]
     fn cache_reuses_equal_content_and_skips_invalid_or_oversized_inputs() {
