@@ -8,13 +8,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-11
+
 ### Performance
 
-- Skip the duplicate ABI, source list, and settings when extracting NatSpec
+- Speed up generation, checks, and JSON export by parsing larger contract
+  selections in parallel. Output order and the first reported error stay
+  the same.
+- Reduce memory use during JSON export by releasing each decoded contract
+  after serialization. A failed export still prints no partial JSON.
+- Skip the duplicate ABI, source list, and settings when reading NatSpec
   from compiler metadata.
-- Parse larger contract selections concurrently while preserving output and
-  error order. JSON export releases each decoded ABI as it writes the result
-  into the output buffer.
 
 ## [0.10.0] - 2026-12-11
 
@@ -640,7 +644,8 @@ Initial release.
   propagation, and `as const` ABI exports for viem/wagmi inference.
 - Hardhat plugin and an npm wrapper that downloads platform-specific binaries.
 
-[Unreleased]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/0xdoublesharp/abi-typegen/compare/v0.9.1...v0.9.2

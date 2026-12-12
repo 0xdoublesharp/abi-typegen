@@ -376,7 +376,7 @@ abi-typegen diff
 | `generate`      | `abi-typegen generate --target viem`                   | Write bindings from compiled artifacts               |
 | `watch`         | `abi-typegen watch --artifacts out`                    | Regenerate when artifacts change                     |
 | `diff`          | `abi-typegen diff --target viem`                       | Preview changes without writing files                |
-| `json`          | `abi-typegen json --pretty`                            | Print the parsed ABI as JSON                         |
+| `json`          | `abi-typegen json --pretty`                            | Print [contract summaries and ABIs](docs/configuration.md#inspecting-compiled-contracts) |
 | `fetch`         | `abi-typegen fetch --name Token --file Token.abi.json` | Import an ABI and generate bindings                  |
 | `init`          | `abi-typegen init`                                     | Add an `[abi-typegen]` section to `foundry.toml`     |
 | `forge-install` | `abi-typegen forge-install --shell zsh`                | Print shell integration that enables `forge typegen` |

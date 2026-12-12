@@ -139,6 +139,25 @@ without a plain file, generation warns and skips that contract. An explicit
 selection or `--clean` stops until you resolve the ambiguity. For example, pass
 `--exclude IERC20.0.8.19` to omit that version.
 
+## Inspecting compiled contracts
+
+Use `json` to inspect the selected contracts or pipe their ABIs into another
+tool. The same `--artifacts`, `--contracts`, and `--exclude` options apply.
+
+```sh
+abi-typegen json --artifacts ./out --contracts Token,Vault --pretty
+```
+
+Each entry in the JSON array includes the contract name, the original ABI,
+counts of functions, events, and errors, and flags for the constructor,
+fallback, and receive functions. If any selected artifact fails to parse,
+the command exits with an error and leaves standard output empty.
+
+On multicore systems, generation, checks, diffs, and JSON export can read two
+artifacts at a time when you select at least eight contracts. Results and
+errors still follow contract name order. To reduce work on a large project,
+use `--contracts` to select just the contracts you need.
+
 ## Hardhat plugin
 
 Add the plugin to an existing Hardhat project. Hardhat 3 uses the plugin-object

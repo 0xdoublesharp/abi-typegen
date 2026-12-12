@@ -298,6 +298,11 @@ Zod checks the length at runtime and preserves it in the parsed output type.
 ## Documentation and identifiers
 
 Renderers propagate available NatSpec into their language's documentation syntax.
+The parser reads `devdoc` and `userdoc` from `metadata.output`, whether the
+compiler stores metadata as an object or a JSON string. For each section,
+the parser uses the object in `metadata.output` if available and otherwise
+checks the top level of the artifact. The top-level `abi` supplies the
+binding definitions.
 A raw ABI without documentation metadata cannot supply source comments.
 
 Parameter names that match reserved words are adjusted:

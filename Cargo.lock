@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "abi-typegen"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "abi-typegen-codegen",
  "abi-typegen-config",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "abi-typegen-codegen"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "abi-typegen-config",
  "abi-typegen-core",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "abi-typegen-config"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "abi-typegen-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "alloy-primitives",
  "serde",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "abi-typegen-runtime"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "alloy-dyn-abi",
  "alloy-json-abi",
