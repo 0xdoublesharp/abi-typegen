@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-25
+
+### Fixed
+
+- Generate bindings for projects with public library functions that use enums,
+  contracts, or storage references, and for contracts that use external function
+  pointers. These functions are skipped with a warning instead of stopping the
+  whole run. Library functions with struct parameters are skipped when the
+  artifact shows that their selector differs from the ABI signature.
+- Read Foundry artifacts named after a compiler profile, such as
+  `Token.via-ir.json`, and ignore `extra_output_files` such as `Token.abi.json`
+  and `Token.metadata.json`.
+- Show warnings about skipped ABI entries, which were previously hidden.
+- Send no API key to the explorer when `ETHERSCAN_API_KEY` is blank.
+
+### Performance
+
+- Speed up C, C++, Unreal, Godot, shell, OCaml, and F# output for contracts with
+  hundreds of overloads of the same function. Generated names are unchanged.
+
+### Changed
+
+- Refresh compatible Rust, Go, Ruby, PHP, and pnpm dependencies (`alloy 2.9.1`,
+  `rustls 0.23.49`, `go-ethereum v1.17.12`, `viem 2.58.15`, `ethers 6.18.0`,
+  `hardhat 3.25.0`).
+
 ## [0.10.1] - 2026-12-11
 
 ### Performance
