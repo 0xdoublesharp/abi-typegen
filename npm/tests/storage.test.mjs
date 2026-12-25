@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +18,8 @@ const require = createRequire(import.meta.url);
 const source = fileURLToPath(new URL("../pnpm-storage.cjs", import.meta.url));
 
 function fixture(t) {
-  const base = mkdtempSync(join(tmpdir(), "abi-pnpm-storage-"));
+  // Node resolves the module's real path, and macOS links its temp directory.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "abi-pnpm-storage-")));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const repo = join(base, "checkout");
   const module = join(repo, "npm", "pnpm-storage.cjs");
