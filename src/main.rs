@@ -659,8 +659,8 @@ fn select_for_generation(config: &Config, clean: bool) -> Result<Vec<(String, Pa
     Ok(artifacts)
 }
 
-// Never pick an arbitrary ABI when several compiler versions produced the
-// same name. A plain artifact next to versioned siblings is authoritative.
+// Never pick an arbitrary ABI when several compiler versions or profiles
+// produced the same name. A plain artifact next to them is authoritative.
 fn resolve_artifacts(
     artifacts: &mut Vec<(String, PathBuf)>,
     import: Option<&str>,
@@ -696,7 +696,7 @@ fn resolve_artifacts(
                 continue;
             }
             let reason = format!(
-                "multiple compiler versions of '{name}' in '{}'; use --exclude to leave one version",
+                "multiple compiler versions or profiles of '{name}' in '{}'; use --exclude to leave one",
                 path.parent().unwrap_or(Path::new(".")).display()
             );
             if clean {
@@ -981,7 +981,11 @@ fn discover_artifacts_in_dir(
             let Some(contract_name) = filename.strip_suffix(".json") else {
                 continue;
             };
-            if filename.ends_with(".dbg.json") || contract_name.is_empty() {
+            if contract_name.is_empty()
+                || SIDE_FILE_SUFFIXES
+                    .iter()
+                    .any(|suffix| contract_name.ends_with(suffix))
+            {
                 continue;
             }
             let contract_name = artifact_contract_name(contract_name);
@@ -994,21 +998,34 @@ fn discover_artifacts_in_dir(
     Ok(())
 }
 
-// Foundry can suffix the filename with a compiler version. Only recognize
-// exactly three numeric components so other invalid names remain errors.
+// JSON files written beside an artifact: Hardhat's debug pointer and Foundry's
+// `extra_output_files`.
+const SIDE_FILE_SUFFIXES: &[&str] = &[".dbg", ".abi", ".metadata", ".legacyAssembly"];
+
+// Foundry names an artifact `Name[.<version>][.<profile>].json` when a contract
+// is compiled more than once. Only recognize exactly three numeric version
+// components and simple profile names so other invalid names remain errors.
 fn artifact_contract_name(stem: &str) -> &str {
-    if let Some((name, version)) = stem.split_once('.') {
-        let mut parts = version.split('.');
-        if (0..3).all(|_| {
-            parts
-                .next()
-                .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-        }) && parts.next().is_none()
-        {
-            return name;
+    let Some((name, variant)) = stem.split_once('.') else {
+        return stem;
+    };
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let profile = |part: &str| {
+        !part.is_empty()
+            && !numeric(part)
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    };
+    let parts: Vec<_> = variant.split('.').collect();
+    let recognized = match parts.as_slice() {
+        [only] => profile(only),
+        [version @ .., last] if version.len() == 3 => {
+            version.iter().all(|part| numeric(part)) && profile(last)
         }
-    }
-    stem
+        version => version.len() == 3 && version.iter().all(|part| numeric(part)),
+    };
+    if recognized { name } else { stem }
 }
 
 // Excluded from coverage: creates a blocking OS file watcher that can't be

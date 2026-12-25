@@ -133,11 +133,14 @@ An allowlist entry that matches no artifact fails generation and checks unless
 excluded. Artifact filenames must use Solidity contract identifiers. Discovery
 accepts a symlink for the artifact root and skips links inside it.
 
-For a compiler-versioned file such as `IERC20.0.8.19.json`, select the contract
-as `IERC20`. A sibling `IERC20.json` takes precedence. If several versions exist
-without a plain file, generation warns and skips that contract. An explicit
-selection or `--clean` stops until you resolve the ambiguity. For example, pass
-`--exclude IERC20.0.8.19` to omit that version.
+Foundry adds the compiler version, compiler profile, or both to a filename when
+it compiles a contract more than once. Select `IERC20.0.8.19.json` or
+`IERC20.via-ir.json` as `IERC20`. A sibling `IERC20.json` takes precedence. If
+several variants exist without a plain file, generation warns and skips that
+contract. An explicit selection or `--clean` stops until you resolve the
+ambiguity. For example, pass `--exclude IERC20.0.8.19` to omit that version.
+Files from Foundry's `extra_output_files` setting, such as `IERC20.abi.json` and
+`IERC20.metadata.json`, are ignored.
 
 ## Inspecting compiled contracts
 
@@ -148,8 +151,8 @@ tool. The same `--artifacts`, `--contracts`, and `--exclude` options apply.
 abi-typegen json --artifacts ./out --contracts Token,Vault --pretty
 ```
 
-Each entry in the JSON array includes the contract name, the original ABI,
-counts of functions, events, and errors, and flags for the constructor,
+Each entry in the JSON array includes the contract name, the ABI without
+[unsupported items](generated-output.md#unsupported-abi-items), counts of functions, events, and errors, and flags for the constructor,
 fallback, and receive functions. If any selected artifact fails to parse,
 the command exits with an error and leaves standard output empty.
 

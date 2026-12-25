@@ -697,9 +697,79 @@ fn versioned_artifacts_use_plain_names_and_never_guess_between_compilers() {
     run_generate(&config, true).unwrap();
     run_check(&config).unwrap();
     assert_file_contains(&config.out_dir.join("IERC20.abi.ts"), "IERC20Abi = []");
-    for name in ["Bad.0.1", "Bad.1..2", "Bad.v0.1.2", "Bad.1.2.3.4"] {
+    for name in [
+        "Bad.0.1",
+        "Bad.1..2",
+        "Bad.v0.1.2",
+        "Bad.1.2.3.4",
+        "Bad.",
+        "Bad.1.2.3.",
+        "Bad.a b",
+        "Bad.a.b",
+    ] {
         assert_eq!(artifact_contract_name(name), name);
     }
+}
+
+#[test]
+fn compiler_profile_artifacts_use_the_contract_name() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    let dir = config.artifacts_dir.join("Shared.sol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let versioned = dir.join("Shared.0.8.20.via-ir.json");
+    std::fs::write(&versioned, TARGET_MATRIX_ARTIFACT_JSON).unwrap();
+    run_generate(&config, true).unwrap();
+    assert_file_contains(&config.out_dir.join("Shared.abi.ts"), "balanceOf");
+
+    // Two profiles can expose different ABIs, so neither one is a safe default.
+    let profile = dir.join("Shared.via-ir.json");
+    std::fs::write(&profile, r#"{"abi":[]}"#).unwrap();
+    assert!(selected_artifacts(&config).unwrap().is_empty());
+    assert!(run_generate(&config, true).is_err());
+    config.contracts = vec!["Shared".into()];
+    assert!(selected_artifacts(&config).is_err());
+    config.exclude = vec!["Shared.0.8.20.via-ir".into()];
+    assert_eq!(selected_artifacts(&config).unwrap()[0].1, profile);
+
+    config.exclude.clear();
+    let plain = dir.join("Shared.json");
+    std::fs::write(&plain, TARGET_MATRIX_ARTIFACT_JSON).unwrap();
+    assert_eq!(
+        selected_artifacts(&config).unwrap(),
+        [("Shared".into(), plain)]
+    );
+}
+
+#[test]
+fn foundry_extra_output_files_are_not_contracts() {
+    let root = tempfile::tempdir().unwrap();
+    let config = generated_config(
+        root.path().join("out"),
+        root.path().join("gen"),
+        Target::Viem,
+    );
+    write_target_matrix_artifact(&config.artifacts_dir, "Token");
+    let dir = config.artifacts_dir.join("Token.sol");
+    for (name, content) in [
+        ("Token.abi.json", "[]"),
+        ("Token.metadata.json", r#"{"output":{"abi":[]}}"#),
+        ("Token.legacyAssembly.json", "{}"),
+        ("Token.0.8.20.metadata.json", "{}"),
+        ("Token.0.8.20.via-ir.abi.json", "[]"),
+    ] {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+    run_generate(&config, true).unwrap();
+    run_check(&config).unwrap();
+    assert_eq!(
+        selected_artifacts(&config).unwrap(),
+        [("Token".into(), dir.join("Token.json"))]
+    );
 }
 
 #[test]
