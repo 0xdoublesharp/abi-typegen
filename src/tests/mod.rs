@@ -1418,6 +1418,18 @@ fn fetch_source_file_takes_priority_over_network_fields() {
 }
 
 #[test]
+fn blank_explorer_keys_are_not_sent() {
+    for (key, expected) in [("", None), ("  ", None), ("real", Some("real"))] {
+        let source =
+            FetchSource::resolve(Some("0x1"), None, "mainnet", None, Some(key.into())).unwrap();
+        let FetchSource::Network { api_key, .. } = source else {
+            panic!("expected a network source");
+        };
+        assert_eq!(api_key.as_deref(), expected);
+    }
+}
+
+#[test]
 fn missing_explicit_config_is_an_error_in_both_modes() {
     let dir = tempfile::tempdir().unwrap();
     for hardhat in [false, true] {

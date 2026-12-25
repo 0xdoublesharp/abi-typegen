@@ -312,7 +312,11 @@ impl<'a> FetchSource<'a> {
         }
         let address = address.context("an ADDRESS or --file is required")?;
         let api_url = fetch::resolve_api_url(network, explicit_url)?;
-        let effective_key = api_key.or_else(|| std::env::var("ETHERSCAN_API_KEY").ok());
+        // A copied .env template often leaves the key blank. Explorers can
+        // reject an empty key where they would accept an anonymous request.
+        let effective_key = api_key
+            .or_else(|| std::env::var("ETHERSCAN_API_KEY").ok())
+            .filter(|key| !key.trim().is_empty());
         Ok(FetchSource::Network {
             address,
             api_url,
