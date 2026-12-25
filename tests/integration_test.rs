@@ -41,6 +41,38 @@ fn init_uses_default_relative_path_and_preserves_existing_settings() {
     assert_eq!(init(), appended);
 }
 
+#[test]
+fn library_functions_without_an_sdk_encoding_are_reported_and_skipped() {
+    let dir = tempfile::tempdir().expect("project");
+    let artifacts = dir.path().join("out/Logic.sol");
+    std::fs::create_dir_all(&artifacts).expect("artifacts");
+    let abi = r#"{"abi":[
+        {"type":"function","name":"mode","inputs":[{"name":"m","type":"Logic.Mode","internalType":"enum Logic.Mode"}],"outputs":[],"stateMutability":"pure"},
+        {"type":"function","name":"plain","inputs":[],"outputs":[],"stateMutability":"pure"}]}"#;
+    std::fs::write(artifacts.join("Logic.json"), abi).expect("artifact");
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_abi-typegen"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .expect("run");
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).expect("stderr");
+        assert_eq!(
+            stderr,
+            "abi-typegen: skipping function 'mode' in 'Logic': bindings cannot encode type 'Logic.Mode'\n"
+        );
+        output.stdout
+    };
+    run(&["generate"]);
+    let bindings =
+        std::fs::read_to_string(dir.path().join("src/generated/Logic.abi.ts")).expect("bindings");
+    assert!(bindings.contains("plain") && !bindings.contains("mode"));
+    let json: serde_json::Value =
+        serde_json::from_slice(&run(&["json"])).expect("warnings stay out of stdout");
+    assert_eq!(json[0]["functions"], 1);
+}
+
 fn default_config() -> Config {
     Config::from_toml_str("").unwrap()
 }

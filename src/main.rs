@@ -168,6 +168,15 @@ fn main() -> Result<()> {
     // Load .env before clap parses so env vars are visible to #[arg(env = "...")]
     dotenvy::dotenv().ok();
     let cli = Cli::parse();
+    // Library crates report skipped ABI items through tracing. Keep them on
+    // stderr so `json` output stays parseable.
+    tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .with_level(false)
+        .without_time()
+        .init();
     run(cli)
 }
 

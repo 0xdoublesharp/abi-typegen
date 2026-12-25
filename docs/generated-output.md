@@ -81,6 +81,27 @@ does not contain native binaries. Unreal output uses the configured module
 identifier to select the C++ `*_API` export macro; its plugin and runtime archive
 are separate from generated contract files.
 
+Output for `Vault` and `IVault` uses the same `IVault.sol` filename, so the
+Solidity target stops when both are selected. This also happens when Foundry
+compiles interfaces generated into its source directory. Exclude one of the two,
+for example with `--exclude "I*"`.
+
+## Unsupported ABI items
+
+The compiler can list items that contract SDKs cannot encode. Generation prints
+a warning for each one and omits it from the bindings and the embedded ABI. The
+rest of the contract is still generated. This applies to:
+
+- functions, events, and errors that use external function pointers
+- public library functions that use enums, contracts, or storage references,
+  which the compiler lists under their source names, such as `Logic.Mode`
+- public library functions that take structs, when the artifact includes the
+  compiler's `methodIdentifiers`. Their selectors use source names too, so
+  a call encoded from the ABI would not reach the function.
+
+A constructor that takes a function pointer is an error because deployment
+helpers need every argument.
+
 ## Go, Rust, Swift, and Kotlin
 
 Each file embeds the contract's JSON ABI plus the canonical signature and selector

@@ -346,3 +346,100 @@ fn natspec_lookup_canonicalizes_integer_aliases_inside_tuple_arrays() {
         Some("Denied aliases")
     );
 }
+
+#[test]
+fn items_with_types_sdks_cannot_encode_are_omitted_from_the_ir_and_raw_abi() {
+    let function = |name: &str, input: Value| json!({"type":"function","name":name,"inputs":[input],"outputs":[],"stateMutability":"pure"});
+    let plain = function("plain", json!({"name":"x","type":"uint256"}));
+    let udvt = function(
+        "udvt",
+        json!({"name":"x","type":"uint256","internalType":"Id"}),
+    );
+    // Contracts and events always use the ABI type for the same enum.
+    let contract_enum = json!({"type":"event","name":"Moved","anonymous":false,"inputs":[
+        {"name":"m","type":"uint8","internalType":"enum Logic.Mode","indexed":true}]});
+    let unsupported = [
+        function(
+            "mode",
+            json!({"name":"m","type":"Logic.Mode","internalType":"enum Logic.Mode"}),
+        ),
+        function(
+            "token",
+            json!({"name":"t","type":"IERC20[2][]","internalType":"contract IERC20[2][]"}),
+        ),
+        function(
+            "stored",
+            json!({"name":"s","type":"uint256[] storage","internalType":"uint256[]"}),
+        ),
+        function(
+            "nested",
+            json!({"name":"n","type":"tuple[]","internalType":"struct Logic.N[]","components":[
+            {"name":"m","type":"Logic.Mode","internalType":"enum Logic.Mode"}]}),
+        ),
+        function(
+            "callback",
+            json!({"name":"cb","type":"function","internalType":"function (uint256) external"}),
+        ),
+        json!({"type":"function","name":"output","inputs":[],"stateMutability":"pure",
+            "outputs":[{"name":"","type":"IERC20","internalType":"contract IERC20"}]}),
+        json!({"type":"error","name":"Bad","inputs":[{"name":"cb","type":"function[]"}]}),
+    ];
+    let supported = json!([plain, udvt, contract_enum]);
+    let mut abi = unsupported.to_vec();
+    abi.insert(1, supported[0].clone());
+    abi.insert(4, supported[1].clone());
+    abi.push(supported[2].clone());
+    let ir = parse_artifact("Logic", &artifact(abi.into())).expect("skips unsupported items");
+    let names: Vec<_> = ir.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["plain", "udvt"]);
+    assert_eq!(ir.events.len(), 1);
+    assert!(ir.errors.is_empty());
+    assert_eq!(ir.raw_abi, supported);
+    assert_eq!(ir.function_abi_indices()["udvt(uint256)"], 1);
+}
+
+#[test]
+fn unknown_types_without_compiler_evidence_are_still_rejected() {
+    for input in [
+        json!({"name":"x","type":"Logic.Mode"}),
+        json!({"name":"x","type":"uint257","internalType":"enum uint7"}),
+        json!({"name":"x","type":"functions"}),
+    ] {
+        let abi = json!([{"type":"function","name":"f","inputs":[input],"outputs":[],"stateMutability":"pure"}]);
+        assert!(
+            parse_artifact("Bad", &artifact(abi.clone())).is_err(),
+            "{abi}"
+        );
+    }
+    // Dropping a constructor would hide its arguments from deployment helpers.
+    let constructor = json!([{"type":"constructor","inputs":[{"name":"cb","type":"function"}],"stateMutability":"nonpayable"}]);
+    assert!(parse_artifact("Bad", &artifact(constructor)).is_err());
+}
+
+#[test]
+fn library_struct_selectors_are_not_replaced_with_tuple_selectors() {
+    let point = json!({"name":"p","type":"tuple","internalType":"struct Logic.Point",
+        "components":[{"name":"x","type":"uint256","internalType":"uint256"}]});
+    let abi = json!([
+        {"type":"function","name":"move","inputs":[point],"outputs":[],"stateMutability":"pure"},
+        {"type":"function","name":"get","inputs":[],"outputs":[point],"stateMutability":"pure"},
+    ]);
+    let parse = |methods: Value| {
+        let json = json!({"abi":abi,"methodIdentifiers":methods}).to_string();
+        parse_artifact("Logic", &json).expect("artifact")
+    };
+    let library = parse(json!({"move(Logic.Point)":"00000000","get()":"6d4ce63c"}));
+    assert_eq!(library.functions.len(), 1);
+    assert_eq!(library.functions[0].name, "get");
+    assert_eq!(library.raw_abi, json!([abi[1]]));
+    // Contracts use the tuple form. Absent or unrelated tables prove nothing.
+    for methods in [
+        json!({"move((uint256))":"00000000","get()":"6d4ce63c"}),
+        json!({"get()":"6d4ce63c"}),
+        json!({}),
+        json!([]),
+        Value::Null,
+    ] {
+        assert_eq!(parse(methods).raw_abi, abi);
+    }
+}

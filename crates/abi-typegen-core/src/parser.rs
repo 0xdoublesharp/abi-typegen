@@ -69,6 +69,26 @@ struct Artifact {
     metadata: CompilerDocs,
     devdoc: Option<Value>,
     userdoc: Option<Value>,
+    #[serde(rename = "methodIdentifiers")]
+    method_identifiers: Option<Value>,
+}
+
+impl Artifact {
+    /// Whether solc hashed a source-level struct name into this selector.
+    ///
+    /// Library functions list struct parameters as ordinary tuples, but their
+    /// selectors use names such as `Logic.Plain`. Only the artifact's own
+    /// selector table can tell these functions apart.
+    fn has_library_selector(&self, name: &str, inputs: &[AbiParam]) -> bool {
+        let Some(Value::Object(methods)) = &self.method_identifiers else {
+            return false;
+        };
+        inputs.iter().any(|input| contains_tuple(&input.ty))
+            && !methods.contains_key(&signature(name, inputs.iter().map(|input| &input.ty)))
+            && methods
+                .keys()
+                .any(|method| method.split('(').next() == Some(name))
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -111,6 +131,17 @@ impl RawAbiItem<'_> {
             .ok_or_else(|| ParseError::MissingName(self.ty.to_owned()))
     }
 
+    /// Returns a type that bindings cannot encode in a named item.
+    fn unsupported_type(&self) -> Option<&str> {
+        if !matches!(self.ty, "function" | "event" | "error") {
+            return None;
+        }
+        self.inputs
+            .iter()
+            .chain(&self.outputs)
+            .find_map(RawParam::unsupported_type)
+    }
+
     fn mutability(&self) -> Result<StateMutability> {
         // Older ABIs only carry boolean flags. Modern stateMutability wins.
         let legacy = if self.constant && self.ty == "function" {
@@ -136,6 +167,41 @@ struct RawParam<'a> {
     components: Vec<RawParam<'a>>,
     #[serde(default)]
     indexed: bool,
+}
+
+impl RawParam<'_> {
+    /// Finds a type that solc emits but contract SDKs cannot encode.
+    ///
+    /// External function pointers use the type `function`. Public library
+    /// functions spell enums, contracts, and storage pointers with their source
+    /// names, and their selectors hash those names too. Mapping such a type to
+    /// its underlying ABI type would silently produce the wrong selector.
+    fn unsupported_type(&self) -> Option<&str> {
+        let library_name = ["enum ", "contract "]
+            .iter()
+            .any(|kind| self.internal_type.and_then(|ty| ty.strip_prefix(kind)) == Some(self.ty));
+        if library_name
+            || self.ty.ends_with(" storage")
+            || self.ty.split('[').next() == Some("function")
+        {
+            return Some(self.ty);
+        }
+        self.components.iter().find_map(RawParam::unsupported_type)
+    }
+}
+
+fn contains_tuple(ty: &SolType) -> bool {
+    match ty {
+        SolType::Tuple(_) => true,
+        SolType::Array(inner) | SolType::FixedArray(inner, _) => contains_tuple(inner),
+        SolType::Uint(_)
+        | SolType::Int(_)
+        | SolType::Bool
+        | SolType::Address
+        | SolType::Bytes
+        | SolType::BytesN(_)
+        | SolType::StringType => false,
+    }
 }
 
 // ── SolType parsing ─────────────────────────────────────────────────────────
@@ -394,10 +460,14 @@ pub fn parse_type_string(ty_str: &str) -> Result<SolType> {
 ///
 /// `name` is the contract name (e.g. `"ERC20"`).
 /// `json` is the full content of `out/<Name>.sol/<Name>.json`.
+///
+/// Functions, events, and errors with types that contract SDKs cannot encode,
+/// such as function pointers and library enum parameters, are logged as
+/// warnings and omitted from every field, including [`ContractIr::raw_abi`].
 pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
-    let artifact: Artifact = serde_json::from_str(json)?;
+    let mut artifact: Artifact = serde_json::from_str(json)?;
 
-    let output = artifact.metadata;
+    let output = std::mem::take(&mut artifact.metadata);
     let docs = Docs {
         dev: output
             .devdoc
@@ -418,11 +488,22 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
     let mut has_fallback = false;
     let mut has_receive = false;
 
-    for value in &artifact.abi {
+    let mut skipped = Vec::new();
+
+    for (index, value) in artifact.abi.iter().enumerate() {
         let item = RawAbiItem::deserialize(value)?;
+        if let Some(ty) = item.unsupported_type() {
+            tracing::warn!(
+                "abi-typegen: skipping {} '{}' in '{name}': bindings cannot encode type '{ty}'",
+                item.ty,
+                item.required_name()?,
+            );
+            skipped.push(index);
+            continue;
+        }
         match item.ty {
             "function" => {
-                let name = item.required_name()?;
+                let function = item.required_name()?;
                 let inputs: Vec<AbiParam> = item
                     .inputs
                     .iter()
@@ -433,9 +514,16 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                     .iter()
                     .map(raw_param_to_abi_param)
                     .collect::<Result<_>>()?;
-                let natspec = docs.item("methods", &name, inputs.iter().map(|input| &input.ty));
+                if artifact.has_library_selector(&function, &inputs) {
+                    tracing::warn!(
+                        "abi-typegen: skipping function '{function}' in '{name}': its library selector uses struct names"
+                    );
+                    skipped.push(index);
+                    continue;
+                }
+                let natspec = docs.item("methods", &function, inputs.iter().map(|input| &input.ty));
                 functions.push(AbiFunction {
-                    name,
+                    name: function,
                     inputs,
                     outputs,
                     state_mutability: item.mutability()?,
@@ -506,6 +594,12 @@ pub fn parse_artifact(name: &str, json: &str) -> Result<ContractIr> {
                 );
             }
         }
+    }
+
+    // SDKs reject an entire ABI over one unknown type, so the embedded ABI must
+    // list the same items as the bindings.
+    for index in skipped.into_iter().rev() {
+        artifact.abi.remove(index);
     }
 
     // Numbered aliases must retain solc's selector order even when another
