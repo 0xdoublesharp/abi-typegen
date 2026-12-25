@@ -1,8 +1,8 @@
 //! F# records and Nethereum contract functions.
-use crate::tuples::TupleRegistry;
+use crate::{naming::Scope, tuples::TupleRegistry};
 use abi_typegen_core::types::{ContractIr, SolType};
 use heck::ToUpperCamelCase;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 mod wrappers;
 
 /// Returns a safe F# module and filename stem.
@@ -24,28 +24,16 @@ pub fn namespace_name(name: &str) -> String {
         stem
     }
 }
-fn unique(base: String, used: &mut HashSet<String>) -> String {
-    let mut name = base.clone();
-    let mut i = 2;
-    while !used.insert(name.clone()) {
-        name = format!("{base}{i}");
-        i += 1;
-    }
-    name
-}
 fn fields<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut used = HashSet::from(["Tag".into()]);
+    let mut scope = Scope::with_reserved(["Tag"]);
     names
         .enumerate()
         .map(|(i, n)| {
-            unique(
-                if n.is_empty() {
-                    format!("Arg{i}")
-                } else {
-                    namespace_name(n)
-                },
-                &mut used,
-            )
+            scope.claim(&if n.is_empty() {
+                format!("Arg{i}")
+            } else {
+                namespace_name(n)
+            })
         })
         .collect()
 }
@@ -164,25 +152,10 @@ fn params(ps: &[abi_typegen_core::types::AbiParam]) -> Vec<Field<'_>> {
 fn stems<'a>(
     names: impl Iterator<Item = &'a str>,
     suffixes: &[&str],
-    used: &mut HashSet<String>,
+    scope: &mut Scope,
 ) -> Vec<String> {
     names
-        .map(|n| {
-            let base = namespace_name(n);
-            let mut stem = base.clone();
-            let mut i = 2;
-            while suffixes
-                .iter()
-                .any(|suffix| used.contains(&format!("{stem}{suffix}")))
-            {
-                stem = format!("{base}{i}");
-                i += 1;
-            }
-            for suffix in suffixes {
-                used.insert(format!("{stem}{suffix}"));
-            }
-            stem
-        })
+        .map(|n| scope.claim_family(&namespace_name(n), suffixes))
         .collect()
 }
 /// Generates F# ABI records and optional Nethereum encoding, decoding and RPC functions.
@@ -193,13 +166,13 @@ pub fn render_fsharp_file(ir: &ContractIr, wrappers: bool) -> String {
         namespace_name(&ir.name),
         quoted(&serde_json::to_string(&ir.raw_abi).expect("ABI serializes"))
     );
-    let mut used = HashSet::new();
+    let mut scope = Scope::default();
     let tuple_names: HashMap<String, String> = registry
         .defs()
         .iter()
         .map(|def| {
             let clean = namespace_name(&def.name);
-            let name = unique(format!("Tuple{clean}"), &mut used);
+            let name = scope.claim(&format!("Tuple{clean}"));
             (def.name.clone(), name)
         })
         .collect();
@@ -235,14 +208,14 @@ pub fn render_fsharp_file(ir: &ContractIr, wrappers: bool) -> String {
             &tuple_names,
         );
     }
-    used.insert("ConstructorParams".into());
+    scope.claim("ConstructorParams");
     if ir.constructor.is_some() {
-        used.insert("DeploymentParams".into());
+        scope.claim("DeploymentParams");
     }
     let functions = stems(
         ir.functions.iter().map(|f| f.name.as_str()),
         &["Params", "Result"],
-        &mut used,
+        &mut scope,
     );
     for (f, n) in ir.functions.iter().zip(&functions) {
         record(
@@ -267,7 +240,7 @@ pub fn render_fsharp_file(ir: &ContractIr, wrappers: bool) -> String {
     let events = stems(
         ir.events.iter().map(|e| e.name.as_str()),
         &["Event", "TopicDecoder"],
-        &mut used,
+        &mut scope,
     );
     for (e, n) in ir.events.iter().zip(&events) {
         let ps = e
@@ -320,7 +293,7 @@ pub fn render_fsharp_file(ir: &ContractIr, wrappers: bool) -> String {
     let errors = stems(
         ir.errors.iter().map(|e| e.name.as_str()),
         &["Error"],
-        &mut used,
+        &mut scope,
     );
     for (e, n) in ir.errors.iter().zip(&errors) {
         record(
@@ -362,7 +335,7 @@ mod tests {
                     .trim_end_matches("()")
             })
             .collect::<Vec<_>>();
-        let unique = definitions.iter().collect::<HashSet<_>>();
+        let unique = definitions.iter().collect::<std::collections::HashSet<_>>();
         assert_eq!(
             definitions.len(),
             unique.len(),

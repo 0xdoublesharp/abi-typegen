@@ -153,6 +153,9 @@ pub fn repeat_indices<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<Optio
 #[derive(Debug, Default)]
 pub struct Scope {
     used: HashSet<String>,
+    /// Lowest suffix worth trying for each repeated base and its roles. Names
+    /// are never released, so suffixes below it stay taken.
+    next: HashMap<String, usize>,
 }
 
 impl Scope {
@@ -160,19 +163,24 @@ impl Scope {
     pub fn with_reserved<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         Self {
             used: names.into_iter().map(str::to_string).collect(),
+            next: HashMap::new(),
         }
     }
 
     /// Claims related names together, placing collision numbers before their role suffixes.
     pub fn claim_family(&mut self, base: &str, roles: &[&str]) -> String {
         let mut candidate = base.to_string();
-        let mut number = 2;
-        while roles
-            .iter()
-            .any(|role| self.used.contains(&format!("{candidate}{role}")))
-        {
-            candidate = format!("{base}{number}");
-            number += 1;
+        if self.family_taken(&candidate, roles) {
+            let key = format!("{base}\0{}", roles.join("\0"));
+            let mut number = self.next.get(&key).copied().unwrap_or(2);
+            loop {
+                candidate = format!("{base}{number}");
+                number += 1;
+                if !self.family_taken(&candidate, roles) {
+                    break;
+                }
+            }
+            self.next.insert(key, number);
         }
         for role in roles {
             self.used.insert(format!("{candidate}{role}"));
@@ -180,19 +188,18 @@ impl Scope {
         candidate
     }
 
+    fn family_taken(&self, candidate: &str, roles: &[&str]) -> bool {
+        let mut name = String::from(candidate);
+        roles.iter().any(|role| {
+            name.truncate(candidate.len());
+            name.push_str(role);
+            self.used.contains(&name)
+        })
+    }
+
     /// Returns `name`, or `name` plus a numeric suffix when it is taken.
     pub fn claim(&mut self, name: &str) -> String {
-        if self.used.insert(name.to_string()) {
-            return name.to_string();
-        }
-        let mut suffix = 2;
-        loop {
-            let candidate = format!("{name}{suffix}");
-            if self.used.insert(candidate.clone()) {
-                return candidate;
-            }
-            suffix += 1;
-        }
+        self.claim_family(name, &[""])
     }
 }
 
@@ -272,6 +279,18 @@ mod tests {
             function("safeTransferFrom", 4),
         ];
         assert_eq!(overload_indices(&functions), [Some(0), None, Some(1)]);
+    }
+
+    #[test]
+    fn remembered_suffixes_stay_separate_for_each_role_set() {
+        let mut scope = Scope::with_reserved(["go_send", "go3"]);
+        assert_eq!(scope.claim_family("go", &["_call", "_send"]), "go2");
+        assert_eq!(scope.claim_family("go", &["_call"]), "go");
+        assert_eq!(scope.claim_family("go", &["_call"]), "go3");
+        assert_eq!(scope.claim("go"), "go");
+        assert_eq!(scope.claim("go"), "go2");
+        assert_eq!(scope.claim("go"), "go4");
+        assert_eq!(scope.claim_family("go", &["_call", "_send"]), "go4");
     }
 
     #[test]
