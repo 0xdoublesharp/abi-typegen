@@ -49,3 +49,4 @@ ureq = { version = "2", features = ["tls"] }
 dotenvy = "0.15"
 toml = { workspace = true }
 tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
